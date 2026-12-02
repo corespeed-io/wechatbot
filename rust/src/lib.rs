@@ -25,6 +25,7 @@ pub mod cdn;
 pub mod crypto;
 pub mod error;
 pub mod protocol;
+pub mod text;
 pub mod types;
 
 pub use bot::{BotOptions, MessageHandler, SendContent, WeChatBot};
@@ -35,4 +36,5 @@ pub use crypto::{
 };
 pub use error::{Result, WeChatBotError};
 pub use protocol::{build_cdn_upload_url, GetUploadUrlParams, GetUploadUrlResponse};
+pub use text::protect_underscores;
 pub use types::*;

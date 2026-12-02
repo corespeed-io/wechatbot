@@ -68,7 +68,7 @@ export {
 } from './media/mime.js'
 export { silkToWav, SILK_SAMPLE_RATE } from './media/voice.js'
 export { downloadFromUrl, type RemoteDownloadResult } from './media/remote.js'
-export { stripMarkdown } from './media/markdown.js'
+export { protectUnderscores, stripMarkdown } from './media/markdown.js'
 
 // ── Storage ─────────────────────────────────────────────────────────────
 export { FileStorage, MemoryStorage } from './storage/index.js'
