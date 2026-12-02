@@ -15,6 +15,7 @@ from .types import (
     MediaType,
 )
 from .client import SendContent, WeChatBot
+from .text import protect_underscores
 from .errors import (
     WeChatBotError,
     ApiError,
@@ -55,4 +56,5 @@ __all__ = [
     "generate_aes_key",
     "decode_aes_key",
     "encrypted_size",
+    "protect_underscores",
 ]
