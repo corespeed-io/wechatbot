@@ -107,7 +107,7 @@ This extension is the developer. It receives the URL via `onQrUrl` callback and 
 |---|---|
 | `@wechatbot/wechatbot` | WeChat iLink Bot SDK — login, poll, send, typing, context_token |
 | `qrcode-terminal` | Render scannable QR code in terminal |
-| `@mariozechner/pi-coding-agent` | Pi extension API (peer dependency) |
+| `@earendil-works/pi-coding-agent` | Pi extension API (peer dependency, `>=0.74`) |
 
 ## Pi Package
 
