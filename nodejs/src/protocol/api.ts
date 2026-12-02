@@ -16,6 +16,7 @@ import {
   type QrCodeResponse,
   type QrStatusResponse,
   type SendMessageRequest,
+  type SendMessageResponse,
   type WireMessageItem,
 } from './types.js'
 
@@ -113,9 +114,9 @@ export class ILinkApi {
     baseUrl: string,
     token: string,
     msg: SendMessageRequest['msg'],
-  ): Promise<Record<string, unknown>> {
+  ): Promise<SendMessageResponse> {
     try {
-      return await this.http.apiPost<Record<string, unknown>>(
+      return await this.http.apiPost<SendMessageResponse>(
         baseUrl,
         '/ilink/bot/sendmessage',
         { msg, base_info: this.baseInfo() },

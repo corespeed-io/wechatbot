@@ -309,18 +309,32 @@ func (c *Client) GetUpdates(ctx context.Context, baseURL, token, cursor string) 
 
 // SendMessage sends a message through the iLink API.
 func (c *Client) SendMessage(ctx context.Context, baseURL, token string, msg interface{}) error {
+	_, err := c.SendMessageWithID(ctx, baseURL, token, msg)
+	return err
+}
+
+// SendMessageWithID sends a message and returns the server-assigned message
+// ID (uint64 as a decimal string, "" when the server sent none).
+func (c *Client) SendMessageWithID(ctx context.Context, baseURL, token string, msg interface{}) (string, error) {
 	body := map[string]interface{}{
 		"msg":       msg,
 		"base_info": c.baseInfo(),
 	}
-	_, err := c.apiPost(ctx, baseURL, "/ilink/bot/sendmessage", token, body, 15*time.Second)
+	raw, err := c.apiPost(ctx, baseURL, "/ilink/bot/sendmessage", token, body, 15*time.Second)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.IsSendRejected() {
 		withHint := *apiErr
 		withHint.Message = apiErr.Message + " — " + SendRejectedHint
-		return &withHint
+		return "", &withHint
 	}
-	return err
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		MessageID json.RawMessage `json:"message_id"`
+	}
+	_ = json.Unmarshal(raw, &resp)
+	return strings.Trim(string(resp.MessageID), "\" \t"), nil
 }
 
 // GetConfig gets the typing ticket for a user.

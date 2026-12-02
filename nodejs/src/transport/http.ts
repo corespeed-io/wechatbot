@@ -1,5 +1,6 @@
 import { ApiError, TransportError } from '../core/errors.js'
 import type { Logger } from '../logger/types.js'
+import { parseWeixinApiJson } from '../protocol/json.js'
 import type { HttpRequestOptions, HttpResponse, RetryPolicy } from './types.js'
 
 const DEFAULT_RETRY_POLICY: RetryPolicy = {
@@ -127,7 +128,7 @@ export class HttpClient {
     }
 
     const text = await response.text()
-    const data = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+    const data = text.trim() ? parseWeixinApiJson<Record<string, unknown>>(text) : {}
 
     // Check HTTP status
     if (!response.ok) {

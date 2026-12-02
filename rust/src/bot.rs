@@ -11,6 +11,7 @@ use crate::cdn::CdnClient;
 use crate::crypto;
 use crate::error::{Result, WeChatBotError};
 use crate::protocol::{self, ILinkClient};
+use crate::quote::MessageCache;
 use crate::types::*;
 use md5::{Digest, Md5};
 use rand::Rng;
@@ -68,6 +69,11 @@ pub struct BotOptions {
     /// submitted code was rejected. Defaults to a stdin prompt when stdin is a
     /// terminal; otherwise login fails with an auth error.
     pub on_verify_code: Option<Box<dyn Fn(bool) -> String + Send + Sync>>,
+    /// How many recent messages (received and sent) to keep in memory by
+    /// server ID. Newer WeChat clients send only the ID of a quoted message;
+    /// the bot uses this cache to fill `QuotedMessage::text`. Default 1000;
+    /// 0 disables the cache.
+    pub message_cache_size: usize,
 }
 
 impl Default for BotOptions {
@@ -79,6 +85,7 @@ impl Default for BotOptions {
             on_error: None,
             bot_agent: None,
             on_verify_code: None,
+            message_cache_size: 1000,
         }
     }
 }
@@ -97,6 +104,7 @@ pub struct WeChatBot {
     on_qr_url: Option<Box<dyn Fn(&str) + Send + Sync>>,
     on_error: Option<Box<dyn Fn(&WeChatBotError) + Send + Sync>>,
     on_verify_code: Option<Box<dyn Fn(bool) -> String + Send + Sync>>,
+    message_cache: MessageCache,
 }
 
 impl WeChatBot {
@@ -118,6 +126,7 @@ impl WeChatBot {
             on_qr_url: opts.on_qr_url,
             on_error: opts.on_error,
             on_verify_code: opts.on_verify_code,
+            message_cache: MessageCache::new(opts.message_cache_size),
         }
     }
 
@@ -281,14 +290,43 @@ impl WeChatBot {
             .write()
             .await
             .insert(msg.user_id.clone(), msg.context_token.clone());
-        self.send_text(&msg.user_id, text, &msg.context_token).await
+        self.send_text(&msg.user_id, text, &msg.context_token)
+            .await
+            .map(|_| ())
     }
 
     /// Send text to a user (needs prior context_token).
     pub async fn send(&self, user_id: &str, text: &str) -> Result<()> {
         let ct = self.context_tokens.read().await.get(user_id).cloned();
         let ct = ct.ok_or_else(|| WeChatBotError::NoContext(user_id.to_string()))?;
-        self.send_text(user_id, text, &ct).await
+        self.send_text(user_id, text, &ct).await.map(|_| ())
+    }
+
+    /// Reply with any content and return the server message ID, so a later
+    /// quote of this reply can be matched.
+    pub async fn reply_with_result(
+        &self,
+        msg: &IncomingMessage,
+        content: SendContent,
+    ) -> Result<SendResult> {
+        self.context_tokens
+            .write()
+            .await
+            .insert(msg.user_id.clone(), msg.context_token.clone());
+        self.send_content(&msg.user_id, &msg.context_token, content)
+            .await
+    }
+
+    /// Send any content to a user (needs prior context_token) and return the
+    /// server message ID.
+    pub async fn send_with_result(
+        &self,
+        user_id: &str,
+        content: SendContent,
+    ) -> Result<SendResult> {
+        let ct = self.context_tokens.read().await.get(user_id).cloned();
+        let ct = ct.ok_or_else(|| WeChatBotError::NoContext(user_id.to_string()))?;
+        self.send_content(user_id, &ct, content).await
     }
 
     /// Show "typing..." indicator.
@@ -316,13 +354,12 @@ impl WeChatBot {
             .insert(msg.user_id.clone(), msg.context_token.clone());
         self.send_content(&msg.user_id, &msg.context_token, content)
             .await
+            .map(|_| ())
     }
 
     /// Send any content type to a user (needs prior context_token).
     pub async fn send_media(&self, user_id: &str, content: SendContent) -> Result<()> {
-        let ct = self.context_tokens.read().await.get(user_id).cloned();
-        let ct = ct.ok_or_else(|| WeChatBotError::NoContext(user_id.to_string()))?;
-        self.send_content(user_id, &ct, content).await
+        self.send_with_result(user_id, content).await.map(|_| ())
     }
 
     /// Download media from an incoming message.
@@ -428,7 +465,17 @@ impl WeChatBot {
 
                     for wire in &updates.msgs {
                         self.remember_context(wire).await;
-                        if let Some(incoming) = IncomingMessage::from_wire(wire) {
+                        if let Some(mut incoming) = IncomingMessage::from_wire(wire) {
+                            // Fill an ID-only quote, then remember this message
+                            if let Some(q) = incoming.quoted.as_mut() {
+                                self.message_cache.resolve(q);
+                            }
+                            self.message_cache.put(
+                                incoming.message_id.as_deref(),
+                                &incoming.text,
+                                incoming.content_type,
+                                false,
+                            );
                             let handlers = self.handlers.lock().await;
                             for handler in handlers.iter() {
                                 handler(&incoming);
@@ -478,88 +525,105 @@ impl WeChatBot {
         user_id: &'a str,
         context_token: &'a str,
         content: SendContent,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SendResult>> + Send + 'a>> {
         Box::pin(async move {
-            let (base_url, token) = self.get_auth().await?;
             match content {
-                SendContent::Text(text) => self.send_text(user_id, &text, context_token).await,
+                SendContent::Text(text) => Ok(SendResult {
+                    message_id: self.send_text(user_id, &text, context_token).await?,
+                    caption_message_id: None,
+                }),
                 SendContent::Image { data, caption } => {
-                    let result = self
-                        .cdn_upload(&base_url, &token, &data, user_id, 1)
-                        .await?;
-                    // iLink rejects a text item and a media item in one item_list
-                    // ("invalid arguments"), so the caption goes first as its own message.
-                    if let Some(cap) = caption {
-                        self.send_text(user_id, &cap, context_token).await?;
-                    }
-                    let mut items = Vec::new();
-                    items.push(json!({"type": 2, "image_item": {
-                        "media": cdn_media_json(&result.media),
-                        "mid_size": result.encrypted_file_size,
-                    }}));
-                    let msg = protocol::build_media_message(user_id, context_token, items);
-                    self.client.send_message(&base_url, &token, &msg).await
+                    self.upload_and_send(user_id, context_token, &data, 1, caption, |r| {
+                        json!({"type": 2, "image_item": {
+                            "media": cdn_media_json(&r.media),
+                            "mid_size": r.encrypted_file_size,
+                        }})
+                    })
+                    .await
                 }
                 SendContent::Video { data, caption } => {
-                    let result = self
-                        .cdn_upload(&base_url, &token, &data, user_id, 2)
-                        .await?;
-                    // iLink rejects a text item and a media item in one item_list
-                    // ("invalid arguments"), so the caption goes first as its own message.
-                    if let Some(cap) = caption {
-                        self.send_text(user_id, &cap, context_token).await?;
-                    }
-                    let mut items = Vec::new();
-                    items.push(json!({"type": 5, "video_item": {
-                        "media": cdn_media_json(&result.media),
-                        "video_size": result.encrypted_file_size,
-                    }}));
-                    let msg = protocol::build_media_message(user_id, context_token, items);
-                    self.client.send_message(&base_url, &token, &msg).await
+                    self.upload_and_send(user_id, context_token, &data, 2, caption, |r| {
+                        json!({"type": 5, "video_item": {
+                            "media": cdn_media_json(&r.media),
+                            "video_size": r.encrypted_file_size,
+                        }})
+                    })
+                    .await
                 }
                 SendContent::File {
                     data,
                     file_name,
                     caption,
-                } => {
-                    let cat = categorize_by_extension(&file_name);
-                    match cat {
-                        "image" => {
-                            self.send_content(
-                                user_id,
-                                context_token,
-                                SendContent::Image { data, caption },
-                            )
-                            .await
-                        }
-                        "video" => {
-                            self.send_content(
-                                user_id,
-                                context_token,
-                                SendContent::Video { data, caption },
-                            )
-                            .await
-                        }
-                        _ => {
-                            if let Some(cap) = caption {
-                                self.send_text(user_id, &cap, context_token).await?;
-                            }
-                            let data_len = data.len();
-                            let result = self
-                                .cdn_upload(&base_url, &token, &data, user_id, 3)
-                                .await?;
-                            let items = vec![json!({"type": 4, "file_item": {
-                                "media": cdn_media_json(&result.media),
-                                "file_name": file_name,
-                                "len": data_len.to_string(),
-                            }})];
-                            let msg = protocol::build_media_message(user_id, context_token, items);
-                            self.client.send_message(&base_url, &token, &msg).await
-                        }
+                } => match categorize_by_extension(&file_name) {
+                    "image" => {
+                        self.send_content(
+                            user_id,
+                            context_token,
+                            SendContent::Image { data, caption },
+                        )
+                        .await
                     }
-                }
+                    "video" => {
+                        self.send_content(
+                            user_id,
+                            context_token,
+                            SendContent::Video { data, caption },
+                        )
+                        .await
+                    }
+                    _ => {
+                        let len = data.len().to_string();
+                        self.upload_and_send(user_id, context_token, &data, 3, caption, |r| {
+                            json!({"type": 4, "file_item": {
+                                "media": cdn_media_json(&r.media),
+                                "file_name": file_name,
+                                "len": len,
+                            }})
+                        })
+                        .await
+                    }
+                },
             }
         })
+    }
+
+    /// Upload to the CDN and send one media item. A caption goes first as its
+    /// own text message: iLink rejects a text item and a media item in one
+    /// item_list ("invalid arguments").
+    async fn upload_and_send(
+        &self,
+        user_id: &str,
+        context_token: &str,
+        data: &[u8],
+        media_type: i32,
+        caption: Option<String>,
+        build_item: impl FnOnce(&UploadResult) -> serde_json::Value,
+    ) -> Result<SendResult> {
+        let (base_url, token) = self.get_auth().await?;
+        let result = self
+            .cdn_upload(&base_url, &token, data, user_id, media_type)
+            .await?;
+        let mut out = SendResult::default();
+        if let Some(cap) = caption {
+            out.caption_message_id = self.send_text(user_id, &cap, context_token).await?;
+        }
+        let msg = protocol::build_media_message(user_id, context_token, vec![build_item(&result)]);
+        out.message_id = self
+            .client
+            .send_message_with_id(&base_url, &token, &msg)
+            .await?;
+        let kind = match media_type {
+            1 => ContentType::Image,
+            2 => ContentType::Video,
+            _ => ContentType::File,
+        };
+        self.message_cache.put(
+            out.message_id.as_deref(),
+            &format!("[{}]", kind.as_str()),
+            kind,
+            true,
+        );
+        Ok(out)
     }
 
     async fn cdn_upload(
@@ -616,13 +680,26 @@ impl WeChatBot {
 
     // --- internal text ---
 
-    async fn send_text(&self, user_id: &str, text: &str, context_token: &str) -> Result<()> {
+    /// Send text in chunks; return the server ID of the last chunk and
+    /// remember the text in the message cache under that ID.
+    async fn send_text(
+        &self,
+        user_id: &str,
+        text: &str,
+        context_token: &str,
+    ) -> Result<Option<String>> {
         let (base_url, token) = self.get_auth().await?;
+        let mut id = None;
         for chunk in chunk_text(text, 4000) {
             let msg = protocol::build_text_message(user_id, context_token, &chunk);
-            self.client.send_message(&base_url, &token, &msg).await?;
+            id = self
+                .client
+                .send_message_with_id(&base_url, &token, &msg)
+                .await?;
         }
-        Ok(())
+        self.message_cache
+            .put(id.as_deref(), text, ContentType::Text, true);
+        Ok(id)
     }
 
     async fn remember_context(&self, wire: &WireMessage) {
