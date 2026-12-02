@@ -32,11 +32,11 @@ export const SDK_VERSION = readVersionFromPackageJson()
  * openclaw-weixin version, so they must be this value — not the SDK version.
  * Bump it after each upstream sync (see docs/protocol.md).
  */
-export const UPSTREAM_PROTOCOL_VERSION = '2.4.6'
+export const UPSTREAM_PROTOCOL_VERSION = '3.0.0'
 
 /**
  * `base_info.channel_version`: upstream version first, our own version as a
- * suffix that the server ignores, e.g. `2.4.6/wechatbot-node-2.2.0`.
+ * suffix that the server ignores, e.g. `3.0.0/wechatbot-node-2.3.0`.
  */
 export const CHANNEL_VERSION = `${UPSTREAM_PROTOCOL_VERSION}/wechatbot-node-${SDK_VERSION}`
 

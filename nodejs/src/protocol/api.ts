@@ -2,7 +2,13 @@ import { randomUUID } from 'node:crypto'
 import { ApiError } from '../core/errors.js'
 import type { HttpClient } from '../transport/http.js'
 import { sanitizeBotAgent } from './bot-agent.js'
-import { buildAuthHeaders, buildCommonHeaders } from './headers.js'
+import {
+  VERIFY_PIN_BUSINESS_DATA,
+  buildAuthHeaders,
+  buildCommonHeaders,
+  buildPostHeaders,
+  cradleHostname,
+} from './headers.js'
 import {
   CHANNEL_VERSION,
   MessageItemType,
@@ -27,6 +33,19 @@ export const SEND_REJECTED_HINT =
   "user's last message. The user must message the bot again. A malformed " +
   'item_list also returns ret=-2.'
 
+export interface ILinkApiOptions {
+  /**
+   * Deployment route tag. Sent as the `SKRouteTag` header and as
+   * `_cradle_hostname=g<routeTag>` on every iLink API URL.
+   */
+  routeTag?: string
+  /**
+   * Ask WeChat to require the phone PIN for this bind: adds
+   * `bot_spam_business_data` (base64 of `{"verify_pin":1}`) to get_bot_qrcode.
+   */
+  verifyPin?: boolean
+}
+
 /** Client timeout for one `get_qrcode_status` long poll. */
 const QR_STATUS_TIMEOUT_MS = 40_000
 
@@ -37,12 +56,24 @@ const QR_STATUS_TIMEOUT_MS = 40_000
  */
 export class ILinkApi {
   private readonly botAgent: string
+  private readonly routeTag?: string
+  private readonly verifyPin: boolean
 
   constructor(
     private readonly http: HttpClient,
     botAgent?: string,
+    options: ILinkApiOptions = {},
   ) {
     this.botAgent = sanitizeBotAgent(botAgent)
+    this.routeTag = options.routeTag?.trim() || undefined
+    this.verifyPin = options.verifyPin ?? false
+  }
+
+  /** Add `_cradle_hostname=g<routeTag>` to an API path when a route tag is set. */
+  private route(path: string): string {
+    const cradle = cradleHostname(this.routeTag)
+    if (!cradle) return path
+    return `${path}${path.includes('?') ? '&' : '?'}_cradle_hostname=${encodeURIComponent(cradle)}`
   }
 
   private baseInfo(): BaseInfo {
@@ -60,9 +91,12 @@ export class ILinkApi {
   async getQrCode(baseUrl: string, localTokenList: string[] = []): Promise<QrCodeResponse> {
     return this.http.apiPost<QrCodeResponse>(
       baseUrl,
-      '/ilink/bot/get_bot_qrcode?bot_type=3',
-      { local_token_list: localTokenList },
-      buildCommonHeaders(),
+      this.route('/ilink/bot/get_bot_qrcode?bot_type=3'),
+      {
+        local_token_list: localTokenList,
+        ...(this.verifyPin ? { bot_spam_business_data: VERIFY_PIN_BUSINESS_DATA } : {}),
+      },
+      buildPostHeaders(undefined, this.routeTag),
     )
   }
 
@@ -83,7 +117,7 @@ export class ILinkApi {
     try {
       // The server holds this long poll for ~30–35 s. Wait longer than that,
       // and treat a timeout or network error as `wait` (same as upstream).
-      return await this.http.apiGet<QrStatusResponse>(baseUrl, path, buildCommonHeaders(), {
+      return await this.http.apiGet<QrStatusResponse>(baseUrl, this.route(path), buildCommonHeaders(this.routeTag), {
         timeoutMs: QR_STATUS_TIMEOUT_MS,
         maxRetries: 0,
       })
@@ -103,9 +137,9 @@ export class ILinkApi {
   ): Promise<GetUpdatesResponse> {
     return this.http.apiPost<GetUpdatesResponse>(
       baseUrl,
-      '/ilink/bot/getupdates',
+      this.route('/ilink/bot/getupdates'),
       { get_updates_buf: cursor, base_info: this.baseInfo() },
-      buildAuthHeaders(token),
+      buildAuthHeaders(token, this.routeTag),
       { timeoutMs: 40_000, signal },
     )
   }
@@ -118,9 +152,9 @@ export class ILinkApi {
     try {
       return await this.http.apiPost<SendMessageResponse>(
         baseUrl,
-        '/ilink/bot/sendmessage',
+        this.route('/ilink/bot/sendmessage'),
         { msg, base_info: this.baseInfo() },
-        buildAuthHeaders(token),
+        buildAuthHeaders(token, this.routeTag),
       )
     } catch (error) {
       if (error instanceof ApiError && error.isSendRejected) {
@@ -144,9 +178,9 @@ export class ILinkApi {
   ): Promise<GetConfigResponse> {
     return this.http.apiPost<GetConfigResponse>(
       baseUrl,
-      '/ilink/bot/getconfig',
+      this.route('/ilink/bot/getconfig'),
       { ilink_user_id: userId, context_token: contextToken, base_info: this.baseInfo() },
-      buildAuthHeaders(token),
+      buildAuthHeaders(token, this.routeTag),
     )
   }
 
@@ -159,9 +193,9 @@ export class ILinkApi {
   ): Promise<Record<string, unknown>> {
     return this.http.apiPost<Record<string, unknown>>(
       baseUrl,
-      '/ilink/bot/sendtyping',
+      this.route('/ilink/bot/sendtyping'),
       { ilink_user_id: userId, typing_ticket: ticket, status, base_info: this.baseInfo() },
-      buildAuthHeaders(token),
+      buildAuthHeaders(token, this.routeTag),
     )
   }
 
@@ -170,18 +204,18 @@ export class ILinkApi {
   async notifyStart(baseUrl: string, token: string): Promise<Record<string, unknown>> {
     return this.http.apiPost<Record<string, unknown>>(
       baseUrl,
-      '/ilink/bot/msg/notifystart',
+      this.route('/ilink/bot/msg/notifystart'),
       { base_info: this.baseInfo() },
-      buildAuthHeaders(token),
+      buildAuthHeaders(token, this.routeTag),
     )
   }
 
   async notifyStop(baseUrl: string, token: string): Promise<Record<string, unknown>> {
     return this.http.apiPost<Record<string, unknown>>(
       baseUrl,
-      '/ilink/bot/msg/notifystop',
+      this.route('/ilink/bot/msg/notifystop'),
       { base_info: this.baseInfo() },
-      buildAuthHeaders(token),
+      buildAuthHeaders(token, this.routeTag),
     )
   }
 
@@ -194,9 +228,9 @@ export class ILinkApi {
   ): Promise<GetUploadUrlResponse> {
     return this.http.apiPost<GetUploadUrlResponse>(
       baseUrl,
-      '/ilink/bot/getuploadurl',
+      this.route('/ilink/bot/getuploadurl'),
       { ...params, base_info: this.baseInfo() },
-      buildAuthHeaders(token),
+      buildAuthHeaders(token, this.routeTag),
     )
   }
 

@@ -74,6 +74,12 @@ pub struct BotOptions {
     /// the bot uses this cache to fill `QuotedMessage::text`. Default 1000;
     /// 0 disables the cache.
     pub message_cache_size: usize,
+    /// Deployment route tag WeChat may give you, e.g. "10086". Sent as the
+    /// `SKRouteTag` header and `_cradle_hostname=g<tag>`.
+    pub route_tag: Option<String>,
+    /// Ask WeChat to require the PIN shown on the phone when binding. Handle
+    /// the PIN with `on_verify_code`.
+    pub verify_pin: bool,
 }
 
 impl Default for BotOptions {
@@ -86,6 +92,8 @@ impl Default for BotOptions {
             bot_agent: None,
             on_verify_code: None,
             message_cache_size: 1000,
+            route_tag: None,
+            verify_pin: false,
         }
     }
 }
@@ -111,7 +119,11 @@ impl WeChatBot {
     /// Create a new bot instance.
     pub fn new(opts: BotOptions) -> Self {
         Self {
-            client: Arc::new(ILinkClient::with_bot_agent(opts.bot_agent.as_deref())),
+            client: Arc::new(
+                ILinkClient::with_bot_agent(opts.bot_agent.as_deref())
+                    .with_route_tag(opts.route_tag.as_deref())
+                    .with_verify_pin(opts.verify_pin),
+            ),
             cdn: CdnClient::new(),
             credentials: RwLock::new(None),
             context_tokens: RwLock::new(HashMap::new()),
