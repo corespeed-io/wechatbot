@@ -23,6 +23,7 @@ from .crypto import (
     generate_aes_key,
 )
 from .errors import ApiError, MediaError, NoContextError
+from .message_cache import CachedMessage, MessageCache
 from .protocol import CDN_BASE_URL, DEFAULT_BASE_URL, ILinkApi
 from .types import (
     CDNMedia,
@@ -35,6 +36,7 @@ from .types import (
     MessageItemType,
     MessageType,
     QuotedMessage,
+    SendResult,
     UploadResult,
     VideoContent,
     VoiceContent,
@@ -79,6 +81,7 @@ class WeChatBot:
         on_error: Callable[[Exception], None] | None = None,
         on_verify_code: Callable[[bool], str] | None = None,
         bot_agent: str | None = None,
+        message_cache_size: int = 1000,
     ) -> None:
         self._base_url = base_url or DEFAULT_BASE_URL
         self._cred_path = Path(cred_path) if cred_path else None
@@ -89,6 +92,8 @@ class WeChatBot:
         self._on_verify_code = on_verify_code
 
         self._api = ILinkApi(bot_agent=bot_agent)
+        # Recent messages by server ID, to fill ID-only quotes. 0 disables.
+        self._message_cache = MessageCache(message_cache_size)
         self._credentials: Credentials | None = None
         self._context_tokens: dict[str, str] = {}
         self._handlers: list[MessageHandler] = []
@@ -126,19 +131,20 @@ class WeChatBot:
 
     # ── Sending ───────────────────────────────────────────────────────
 
-    async def reply(self, msg: IncomingMessage, text: str) -> None:
+    async def reply(self, msg: IncomingMessage, text: str) -> SendResult:
         """Reply to an incoming message with text.
 
         For media (images, files, video), use :meth:`reply_media`.
         """
         self._context_tokens[msg.user_id] = msg._context_token
-        await self._send_content(msg.user_id, msg._context_token, text)
+        result = await self._send_content(msg.user_id, msg._context_token, text)
         try:
             await self.stop_typing(msg.user_id)
         except Exception:
             pass
+        return result
 
-    async def reply_media(self, msg: IncomingMessage, content: SendContent) -> None:
+    async def reply_media(self, msg: IncomingMessage, content: SendContent) -> SendResult:
         """Reply to an incoming message with media content.
 
         Accepts text string or media dict::
@@ -148,13 +154,14 @@ class WeChatBot:
             await bot.reply_media(msg, {"video": mp4_bytes, "caption": "Check this"})
         """
         self._context_tokens[msg.user_id] = msg._context_token
-        await self._send_content(msg.user_id, msg._context_token, content)
+        result = await self._send_content(msg.user_id, msg._context_token, content)
         try:
             await self.stop_typing(msg.user_id)
         except Exception:
             pass
+        return result
 
-    async def send(self, user_id: str, text: str) -> None:
+    async def send(self, user_id: str, text: str) -> SendResult:
         """Send a text message to a user (requires prior context_token).
 
         For media (images, files, video), use :meth:`send_media`.
@@ -162,14 +169,14 @@ class WeChatBot:
         ct = self._context_tokens.get(user_id)
         if not ct:
             raise NoContextError(user_id)
-        await self._send_content(user_id, ct, text)
+        return await self._send_content(user_id, ct, text)
 
-    async def send_media(self, user_id: str, content: SendContent) -> None:
+    async def send_media(self, user_id: str, content: SendContent) -> SendResult:
         """Send media content to a user (requires prior context_token)."""
         ct = self._context_tokens.get(user_id)
         if not ct:
             raise NoContextError(user_id)
-        await self._send_content(user_id, ct, content)
+        return await self._send_content(user_id, ct, content)
 
     # ── Download ───────────────────────────────────────────────────
 
@@ -282,6 +289,11 @@ class WeChatBot:
                     self._remember_context(raw)
                     msg = self._parse_message(raw)
                     if msg:
+                        # Fill an ID-only quote, then remember this message
+                        self._message_cache.resolve(msg.quoted_message)
+                        self._message_cache.put(
+                            msg.message_id, CachedMessage(msg.text, msg.type, False)
+                        )
                         await self._dispatch(msg)
 
             except ApiError as e:
@@ -338,20 +350,20 @@ class WeChatBot:
 
     async def _send_content(
         self, user_id: str, context_token: str, content: SendContent,
-    ) -> None:
+    ) -> SendResult:
         # String shorthand → text
         if isinstance(content, str):
-            await self._send_text(user_id, content, context_token)
-            return
+            return SendResult(message_id=await self._send_text(user_id, content, context_token))
 
         # {"text": ...}
         if "text" in content:
-            await self._send_text(user_id, content["text"], context_token)
-            return
+            return SendResult(
+                message_id=await self._send_text(user_id, content["text"], context_token)
+            )
 
         # {"image": bytes}
         if "image" in content:
-            await self._send_media_buffer(
+            return await self._send_media_buffer(
                 user_id, context_token, content["image"],
                 MediaType.IMAGE,
                 lambda result: {"type": int(MessageItemType.IMAGE), "image_item": {
@@ -360,11 +372,10 @@ class WeChatBot:
                 }},
                 content.get("caption"),
             )
-            return
 
         # {"video": bytes}
         if "video" in content:
-            await self._send_media_buffer(
+            return await self._send_media_buffer(
                 user_id, context_token, content["video"],
                 MediaType.VIDEO,
                 lambda result: {"type": int(MessageItemType.VIDEO), "video_item": {
@@ -373,7 +384,6 @@ class WeChatBot:
                 }},
                 content.get("caption"),
             )
-            return
 
         # {"file": bytes, "file_name": str}
         if "file" in content:
@@ -381,23 +391,18 @@ class WeChatBot:
             category = _categorize_by_extension(file_name)
 
             if category == "image":
-                await self._send_content(user_id, context_token, {
+                return await self._send_content(user_id, context_token, {
                     "image": content["file"], "caption": content.get("caption"),
                 })
-                return
 
             if category == "video":
-                await self._send_content(user_id, context_token, {
+                return await self._send_content(user_id, context_token, {
                     "video": content["file"], "caption": content.get("caption"),
                 })
-                return
 
             # Generic file
-            caption = content.get("caption")
-            if caption:
-                await self._send_text(user_id, caption, context_token)
             raw_data = content["file"]
-            await self._send_media_buffer(
+            return await self._send_media_buffer(
                 user_id, context_token, raw_data,
                 MediaType.FILE,
                 lambda result: {"type": int(MessageItemType.FILE), "file_item": {
@@ -405,8 +410,8 @@ class WeChatBot:
                     "file_name": file_name,
                     "len": str(len(raw_data)),
                 }},
+                content.get("caption"),
             )
-            return
 
         raise ValueError(f"Unsupported content type: {content!r}")
 
@@ -418,16 +423,21 @@ class WeChatBot:
         media_type: int,
         build_item: Callable[[UploadResult], dict[str, Any]],
         caption: str | None = None,
-    ) -> None:
+    ) -> SendResult:
         creds = self._require_creds()
         result = await self._cdn_upload(creds, data, user_id, media_type)
         # iLink rejects a text item and a media item in one item_list
         # ("invalid arguments"), so the caption goes first as its own message.
+        caption_id = None
         if caption:
-            await self._send_text(user_id, caption, context_token)
+            caption_id = await self._send_text(user_id, caption, context_token)
         msg = self._api.build_media_message(user_id, context_token, [build_item(result)])
-        await self._api.send_message(creds.base_url, creds.token, msg)
+        resp = await self._api.send_message(creds.base_url, creds.token, msg)
+        message_id = _id_str(resp.get("message_id"))
+        kind = _MEDIA_CONTENT_TYPE.get(media_type, "file")
+        self._message_cache.put(message_id, CachedMessage(f"[{kind}]", kind, True))
         self._log(f"Sent media type={media_type} to {user_id} ({len(data)} bytes)")
+        return SendResult(message_id=message_id, caption_message_id=caption_id)
 
     # ── Internal: CDN download ─────────────────────────────────────
 
@@ -513,13 +523,18 @@ class WeChatBot:
 
     # ── Internal: text ─────────────────────────────────────────────
 
-    async def _send_text(self, user_id: str, text: str, context_token: str) -> None:
+    async def _send_text(self, user_id: str, text: str, context_token: str) -> str | None:
+        """Send text; return the server ID of the last chunk and cache the text."""
         if not text:
             raise ValueError("Message text cannot be empty")
         creds = self._require_creds()
+        message_id = None
         for chunk in _chunk_text(text, 4000):
             msg = self._api.build_text_message(user_id, context_token, chunk)
-            await self._api.send_message(creds.base_url, creds.token, msg)
+            resp = await self._api.send_message(creds.base_url, creds.token, msg)
+            message_id = _id_str(resp.get("message_id"))
+        self._message_cache.put(message_id, CachedMessage(text, "text", True))
+        return message_id
 
     def _remember_context(self, raw: dict[str, Any]) -> None:
         mt = raw.get("message_type")
@@ -573,9 +588,7 @@ class WeChatBot:
                     duration_ms=vi.get("play_length"),
                 ))
             if item.get("ref_msg"):
-                ref = item["ref_msg"]
-                qt = ref.get("message_item", {}).get("text_item", {}).get("text")
-                quoted = QuotedMessage(title=ref.get("title"), text=qt)
+                quoted = _parse_ref_message(item["ref_msg"])
 
         return IncomingMessage(
             user_id=raw["from_user_id"],
@@ -587,6 +600,7 @@ class WeChatBot:
             images=images, voices=voices, files=files, videos=videos,
             quoted_message=quoted, raw=raw,
             _context_token=raw.get("context_token", ""),
+            message_id=_id_str(raw.get("message_id")),
         )
 
     async def _dispatch(self, msg: IncomingMessage) -> None:
@@ -610,6 +624,34 @@ class WeChatBot:
 
     def _log(self, msg: str) -> None:
         print(f"[wechatbot] {msg}", file=sys.stderr)
+
+
+_MEDIA_CONTENT_TYPE = {
+    int(MediaType.IMAGE): "image",
+    int(MediaType.VIDEO): "video",
+    int(MediaType.FILE): "file",
+    int(MediaType.VOICE): "voice",
+}
+
+
+def _id_str(value: Any) -> str | None:
+    """uint64 IDs arrive as JSON numbers or strings; expose them as strings."""
+    if value is None or value == "":
+        return None
+    return str(value).strip() or None
+
+
+def _parse_ref_message(ref: dict[str, Any]) -> QuotedMessage:
+    item = ref.get("message_item") or {}
+    # type 0 is an empty placeholder item (ID-only quote): leave type unset.
+    kind = _detect_type([item]) if item.get("type") else None
+    return QuotedMessage(
+        title=ref.get("title"),
+        text=(item.get("text_item") or {}).get("text"),
+        type=kind,
+        message_id=_id_str(ref.get("svr_id")) or _id_str(item.get("msg_id")),
+        partial_text=ref.get("partial_text"),
+    )
 
 
 def _detect_type(items: list[dict[str, Any]]) -> str:

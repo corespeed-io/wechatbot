@@ -20,7 +20,13 @@
 // ═══════════════════════════════════════════════════════════════════════
 
 // ── Core ────────────────────────────────────────────────────────────────
-export { WeChatBot, type WeChatBotOptions, type SendContent, type DownloadedMedia } from './core/client.js'
+export {
+  WeChatBot,
+  type WeChatBotOptions,
+  type SendContent,
+  type SendResult,
+  type DownloadedMedia,
+} from './core/client.js'
 export { TypedEmitter, type BotEventMap } from './core/events.js'
 export {
   ApiError,
@@ -42,6 +48,7 @@ export type {
   IncomingMessage,
   MessageContentType,
   QuotedMessage,
+  PartialText,
   VideoContent,
   VoiceContent,
 } from './message/types.js'

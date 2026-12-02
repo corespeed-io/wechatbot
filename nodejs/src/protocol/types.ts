@@ -4,6 +4,7 @@
 // ═══════════════════════════════════════════════════════════════════════
 
 import { readFileSync } from 'node:fs'
+import type { PartialText } from '../message/partial-quote.js'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -129,10 +130,16 @@ export interface VideoItem {
 export interface RefMessage {
   title?: string
   message_item?: WireMessageItem
+  /** Server ID of the quoted message. Newer clients send this instead of its content. */
+  svr_id?: string
+  /** Present when the user quoted only part of the message. */
+  partial_text?: PartialText
 }
 
 export interface WireMessageItem {
   type: MessageItemType
+  /** uint64 on the wire; parsed losslessly as a string. */
+  msg_id?: string
   text_item?: TextItem
   image_item?: ImageItem
   voice_item?: VoiceItem
@@ -143,7 +150,8 @@ export interface WireMessageItem {
 
 export interface WireMessage {
   seq?: number
-  message_id?: number
+  /** uint64 on the wire; parsed losslessly as a string. */
+  message_id?: string
   from_user_id: string
   to_user_id: string
   client_id: string
@@ -185,6 +193,13 @@ export interface SendMessageRequest {
     item_list: WireMessageItem[]
   }
   base_info: BaseInfo
+}
+
+export interface SendMessageResponse {
+  ret?: number
+  errmsg?: string
+  /** Server-assigned ID of the sent message (uint64, parsed as a string). */
+  message_id?: string
 }
 
 export interface SendTypingRequest {

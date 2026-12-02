@@ -24,6 +24,7 @@ export class MessageSender {
   /**
    * Send a text message to a user.
    * Long texts are automatically chunked at 2000 character boundaries.
+   * Returns the server message ID of the last chunk, when the server sends one.
    */
   async sendText(
     baseUrl: string,
@@ -31,7 +32,7 @@ export class MessageSender {
     userId: string,
     text: string,
     contextToken?: string,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     const ctx = contextToken ?? this.contextStore.get(userId)
     if (!ctx) throw new NoContextError(userId)
 
@@ -40,15 +41,17 @@ export class MessageSender {
     }
 
     const chunks = chunkText(text, MAX_TEXT_LENGTH)
+    let messageId: string | undefined
     for (const chunk of chunks) {
       const msg = this.api.buildTextMessagePayload(userId, ctx, chunk)
-      await this.api.sendMessage(baseUrl, token, msg)
+      messageId = (await this.api.sendMessage(baseUrl, token, msg)).message_id
     }
 
     this.logger.debug(`Sent text to ${userId}`, {
       length: text.length,
       chunks: chunks.length,
     })
+    return messageId
   }
 
   /**
@@ -58,9 +61,10 @@ export class MessageSender {
     baseUrl: string,
     token: string,
     msg: SendMessageRequest['msg'],
-  ): Promise<void> {
-    await this.api.sendMessage(baseUrl, token, msg)
+  ): Promise<string | undefined> {
+    const resp = await this.api.sendMessage(baseUrl, token, msg)
     this.logger.debug(`Sent raw message to ${msg.to_user_id}`)
+    return resp.message_id
   }
 
   /**
@@ -72,13 +76,14 @@ export class MessageSender {
     userId: string,
     items: WireMessageItem[],
     contextToken?: string,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     const ctx = contextToken ?? this.contextStore.get(userId)
     if (!ctx) throw new NoContextError(userId)
 
     const msg = this.api.buildMediaMessagePayload(userId, ctx, items)
-    await this.api.sendMessage(baseUrl, token, msg)
+    const resp = await this.api.sendMessage(baseUrl, token, msg)
     this.logger.debug(`Sent media to ${userId}`, { itemCount: items.length })
+    return resp.message_id
   }
 }
 

@@ -378,6 +378,19 @@ impl ILinkClient {
     }
 
     pub async fn send_message(&self, base_url: &str, token: &str, msg: &Value) -> Result<()> {
+        self.send_message_with_id(base_url, token, msg)
+            .await
+            .map(|_| ())
+    }
+
+    /// Send a message and return the server-assigned message ID (uint64 as a
+    /// decimal string), or `None` when the server sent none.
+    pub async fn send_message_with_id(
+        &self,
+        base_url: &str,
+        token: &str,
+        msg: &Value,
+    ) -> Result<Option<String>> {
         let body = json!({
             "msg": msg,
             "base_info": self.base_info()
@@ -386,7 +399,11 @@ impl ILinkClient {
             .api_post(base_url, "/ilink/bot/sendmessage", token, &body, 15)
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(resp) => Ok(match &resp["message_id"] {
+                Value::Number(n) => Some(n.to_string()),
+                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            }),
             Err(WeChatBotError::Api {
                 message,
                 http_status,
