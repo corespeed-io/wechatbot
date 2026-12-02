@@ -57,8 +57,20 @@ async def clear_credentials(path: Path | None = None) -> None:
     target.unlink(missing_ok=True)
 
 
+def status_needs_verify_code(status: str) -> bool:
+    """Any status containing need_verifycode asks for the phone's digits
+    (need_verifycode, confirmed_but_need_verifycode, ...), as upstream does."""
+    return "need_verifycode" in status
+
+
 async def _read_verify_code(is_retry: bool) -> str:
     """Default pairing-code prompt: read a line from stdin."""
+    if not sys.stdin.isatty():
+        raise AuthError(
+            "WeChat asked for the pairing code shown on the phone, but no "
+            "on_verify_code callback was given and stdin is not a terminal. "
+            "Pass on_verify_code to supply the code."
+        )
     prompt = (
         "Code mismatch — enter the pairing code shown in WeChat again: "
         if is_retry
@@ -112,7 +124,7 @@ async def login(
             status = await api.poll_qr_status(
                 current_poll_base_url, qr["qrcode"], pending_verify_code
             )
-            current = status["status"]
+            current = status.get("status", "wait")
 
             if current != last_status:
                 last_status = current
@@ -151,7 +163,7 @@ async def login(
                 return creds
 
             # Pair-code challenge: ask the user for the digits shown in WeChat
-            if current == "need_verifycode":
+            if status_needs_verify_code(current):
                 is_retry = pending_verify_code is not None
                 if on_verify_code:
                     pending_verify_code = on_verify_code(is_retry)

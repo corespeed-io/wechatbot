@@ -28,13 +28,13 @@ type MessageHandler func(msg *IncomingMessage)
 
 // Options configures a Bot instance.
 type Options struct {
-	BaseURL      string
-	CredPath     string
-	LogLevel     string // "debug", "info", "warn", "error", "silent"
-	OnQRURL      func(url string)
-	OnScanned    func()
-	OnExpired    func()
-	OnError      func(err error)
+	BaseURL   string
+	CredPath  string
+	LogLevel  string // "debug", "info", "warn", "error", "silent"
+	OnQRURL   func(url string)
+	OnScanned func()
+	OnExpired func()
+	OnError   func(err error)
 	// OnVerifyCode is called when the server requires a pairing code (the
 	// digits shown in WeChat on the user's phone). isRetry is true when a
 	// previously submitted code was rejected. Defaults to a stdin prompt.
@@ -42,7 +42,18 @@ type Options struct {
 	// BotAgent identifies the app driving this bot, sent as base_info.bot_agent
 	// on every API request (e.g. "MyApp/1.2 (prod)"). Invalid values fall back
 	// to protocol.DefaultBotAgent.
-	BotAgent     string
+	BotAgent string
+	// MessageCacheSize is how many recent messages (received and sent) to
+	// keep in memory by server ID. Newer WeChat clients send only the ID of a
+	// quoted message; the SDK uses this cache to fill QuotedMessage.Text.
+	// 0 means the default (1000); a negative value disables the cache.
+	MessageCacheSize int
+	// RouteTag is a deployment route tag WeChat may give you, e.g. "10086".
+	// Sent as the SKRouteTag header and _cradle_hostname=g<RouteTag>.
+	RouteTag string
+	// VerifyPin asks WeChat to require the PIN shown on the phone when
+	// binding. Handle the PIN with OnVerifyCode.
+	VerifyPin bool
 }
 
 // Bot is the main WeChat bot client.
@@ -56,6 +67,7 @@ type Bot struct {
 	stopped       bool
 	mu            sync.Mutex
 	cancelPoll    context.CancelFunc
+	messageCache  *messageCache
 }
 
 // New creates a new Bot instance.
@@ -69,18 +81,25 @@ func New(opts ...Options) *Bot {
 	}
 	client := protocol.NewClient()
 	client.BotAgent = protocol.SanitizeBotAgent(o.BotAgent)
+	client.RouteTag = o.RouteTag
+	client.VerifyPin = o.VerifyPin
+	cacheSize := o.MessageCacheSize
+	if cacheSize == 0 {
+		cacheSize = 1000
+	}
 	return &Bot{
-		opts:   o,
-		client: client,
+		opts:         o,
+		client:       client,
+		messageCache: newMessageCache(cacheSize),
 	}
 }
 
 // Login performs QR code login or loads stored credentials.
 func (b *Bot) Login(ctx context.Context, force bool) (*Credentials, error) {
 	creds, err := auth.Login(ctx, b.client, auth.LoginOptions{
-		BaseURL:   b.opts.BaseURL,
-		CredPath:  b.opts.CredPath,
-		Force:     force,
+		BaseURL:      b.opts.BaseURL,
+		CredPath:     b.opts.CredPath,
+		Force:        force,
 		OnQRURL:      b.opts.OnQRURL,
 		OnScanned:    b.opts.OnScanned,
 		OnExpired:    b.opts.OnExpired,
@@ -113,8 +132,8 @@ func (b *Bot) OnMessage(handler MessageHandler) {
 
 // Reply sends a text reply to an incoming message.
 func (b *Bot) Reply(ctx context.Context, msg *IncomingMessage, text string) error {
-	b.contextTokens.Store(msg.UserID, msg.ContextToken)
-	return b.sendText(ctx, msg.UserID, text, msg.ContextToken)
+	_, err := b.ReplyWithResult(ctx, msg, SendContent{Text: text})
+	return err
 }
 
 // Send sends a text message to a user (requires prior context_token).
@@ -123,7 +142,8 @@ func (b *Bot) Send(ctx context.Context, userID, text string) error {
 	if !ok {
 		return fmt.Errorf("no context_token for user %s", userID)
 	}
-	return b.sendText(ctx, userID, text, ct.(string))
+	_, err := b.sendText(ctx, userID, text, ct.(string))
+	return err
 }
 
 // SendTyping shows the "typing..." indicator.
@@ -190,17 +210,31 @@ func SendFile(data []byte, fileName string) SendContent {
 
 // ReplyContent replies with any content type.
 func (b *Bot) ReplyContent(ctx context.Context, msg *IncomingMessage, content SendContent) error {
+	_, err := b.ReplyWithResult(ctx, msg, content)
+	return err
+}
+
+// ReplyWithResult replies with any content type and returns the server
+// message ID, so a later quote of this reply can be matched.
+func (b *Bot) ReplyWithResult(ctx context.Context, msg *IncomingMessage, content SendContent) (SendResult, error) {
 	b.contextTokens.Store(msg.UserID, msg.ContextToken)
 	return b.sendContent(ctx, msg.UserID, msg.ContextToken, content)
 }
 
-// SendMedia sends any content type to a user.
-func (b *Bot) SendMedia(ctx context.Context, userID string, content SendContent) error {
+// SendWithResult sends any content type to a user (requires a prior
+// context_token) and returns the server message ID.
+func (b *Bot) SendWithResult(ctx context.Context, userID string, content SendContent) (SendResult, error) {
 	ct, ok := b.contextTokens.Load(userID)
 	if !ok {
-		return fmt.Errorf("no context_token for user %s", userID)
+		return SendResult{}, fmt.Errorf("no context_token for user %s", userID)
 	}
 	return b.sendContent(ctx, userID, ct.(string), content)
+}
+
+// SendMedia sends any content type to a user.
+func (b *Bot) SendMedia(ctx context.Context, userID string, content SendContent) error {
+	_, err := b.SendWithResult(ctx, userID, content)
+	return err
 }
 
 // Download downloads media from an incoming message.
@@ -344,6 +378,9 @@ func (b *Bot) Run(ctx context.Context) error {
 			if incoming == nil {
 				continue
 			}
+			// Fill an ID-only quote from the cache, then remember this message
+			b.messageCache.resolve(incoming.QuotedMessage)
+			b.messageCache.put(cachedMessage{id: incoming.MessageID, text: incoming.Text, kind: incoming.Type})
 			for _, h := range b.handlers {
 				h(incoming)
 			}
@@ -363,94 +400,86 @@ func (b *Bot) Stop() {
 
 // --- internal ---
 
-func (b *Bot) sendContent(ctx context.Context, userID, contextToken string, content SendContent) error {
+func (b *Bot) sendContent(ctx context.Context, userID, contextToken string, content SendContent) (SendResult, error) {
 	// Text
 	if content.Text != "" {
-		return b.sendText(ctx, userID, content.Text, contextToken)
+		id, err := b.sendText(ctx, userID, content.Text, contextToken)
+		return SendResult{MessageID: id}, err
 	}
 
 	creds := b.getCreds()
 	if creds == nil {
-		return fmt.Errorf("not logged in; call Login() first")
+		return SendResult{}, fmt.Errorf("not logged in; call Login() first")
 	}
 
-	// Image
-	if content.Image != nil {
-		result, err := b.cdnUpload(ctx, creds, content.Image, userID, int(MediaImage))
-		if err != nil {
-			return err
-		}
-		items := []map[string]interface{}{}
-		if content.Caption != "" {
-			items = append(items, map[string]interface{}{
-				"type": 1, "text_item": map[string]string{"text": content.Caption},
-			})
-		}
-		items = append(items, map[string]interface{}{
-			"type": 2, "image_item": map[string]interface{}{
-				"media":    cdnMediaMap(&result.Media),
-				"mid_size": result.EncryptedFileSize,
-			},
-		})
-		msg := protocol.BuildMediaMessage(userID, contextToken, items)
-		return b.client.SendMessage(ctx, creds.BaseURL, creds.Token, msg)
-	}
-
-	// Video
-	if content.Video != nil {
-		result, err := b.cdnUpload(ctx, creds, content.Video, userID, int(MediaVideo))
-		if err != nil {
-			return err
-		}
-		items := []map[string]interface{}{}
-		if content.Caption != "" {
-			items = append(items, map[string]interface{}{
-				"type": 1, "text_item": map[string]string{"text": content.Caption},
-			})
-		}
-		items = append(items, map[string]interface{}{
-			"type": 5, "video_item": map[string]interface{}{
-				"media":      cdnMediaMap(&result.Media),
-				"video_size": result.EncryptedFileSize,
-			},
-		})
-		msg := protocol.BuildMediaMessage(userID, contextToken, items)
-		return b.client.SendMessage(ctx, creds.BaseURL, creds.Token, msg)
-	}
-
-	// File (auto-route by extension)
+	// File: route images and videos by extension
 	if content.File != nil {
 		fileName := content.FileName
 		if fileName == "" {
 			fileName = "file.bin"
 		}
-		cat := categorizeByExtension(fileName)
-		if cat == "image" {
+		switch categorizeByExtension(fileName) {
+		case "image":
 			return b.sendContent(ctx, userID, contextToken, SendContent{Image: content.File, Caption: content.Caption})
-		}
-		if cat == "video" {
+		case "video":
 			return b.sendContent(ctx, userID, contextToken, SendContent{Video: content.File, Caption: content.Caption})
 		}
-		// Generic file
-		if content.Caption != "" {
-			_ = b.sendText(ctx, userID, content.Caption, contextToken)
-		}
-		result, err := b.cdnUpload(ctx, creds, content.File, userID, int(MediaFile))
-		if err != nil {
-			return err
-		}
-		items := []map[string]interface{}{
-			{"type": 4, "file_item": map[string]interface{}{
-				"media":     cdnMediaMap(&result.Media),
-				"file_name": fileName,
-				"len":       strconv.Itoa(len(content.File)),
-			}},
-		}
-		msg := protocol.BuildMediaMessage(userID, contextToken, items)
-		return b.client.SendMessage(ctx, creds.BaseURL, creds.Token, msg)
+		data := content.File
+		return b.sendMedia(ctx, creds, userID, contextToken, data, MediaFile, ContentFile, content.Caption,
+			func(r *UploadResult) map[string]interface{} {
+				return map[string]interface{}{"type": 4, "file_item": map[string]interface{}{
+					"media":     cdnMediaMap(&r.Media),
+					"file_name": fileName,
+					"len":       strconv.Itoa(len(data)),
+				}}
+			})
 	}
 
-	return fmt.Errorf("empty SendContent")
+	if content.Image != nil {
+		return b.sendMedia(ctx, creds, userID, contextToken, content.Image, MediaImage, ContentImage, content.Caption,
+			func(r *UploadResult) map[string]interface{} {
+				return map[string]interface{}{"type": 2, "image_item": map[string]interface{}{
+					"media":    cdnMediaMap(&r.Media),
+					"mid_size": r.EncryptedFileSize,
+				}}
+			})
+	}
+
+	if content.Video != nil {
+		return b.sendMedia(ctx, creds, userID, contextToken, content.Video, MediaVideo, ContentVideo, content.Caption,
+			func(r *UploadResult) map[string]interface{} {
+				return map[string]interface{}{"type": 5, "video_item": map[string]interface{}{
+					"media":      cdnMediaMap(&r.Media),
+					"video_size": r.EncryptedFileSize,
+				}}
+			})
+	}
+
+	return SendResult{}, fmt.Errorf("empty SendContent")
+}
+
+// sendMedia uploads data to the CDN and sends it as one media item. A caption
+// goes first as its own text message: iLink rejects a text item and a media
+// item in one item_list ("invalid arguments").
+func (b *Bot) sendMedia(ctx context.Context, creds *auth.Credentials, userID, contextToken string,
+	data []byte, mediaType MediaType, kind ContentType, caption string,
+	buildItem func(*UploadResult) map[string]interface{}) (SendResult, error) {
+	result, err := b.cdnUpload(ctx, creds, data, userID, int(mediaType))
+	if err != nil {
+		return SendResult{}, err
+	}
+	var res SendResult
+	if caption != "" {
+		if res.CaptionMessageID, err = b.sendText(ctx, userID, caption, contextToken); err != nil {
+			return res, err
+		}
+	}
+	msg := protocol.BuildMediaMessage(userID, contextToken, []map[string]interface{}{buildItem(result)})
+	if res.MessageID, err = b.client.SendMessageWithID(ctx, creds.BaseURL, creds.Token, msg); err != nil {
+		return res, err
+	}
+	b.messageCache.put(cachedMessage{id: res.MessageID, text: "[" + string(kind) + "]", kind: kind, fromBot: true})
+	return res, nil
 }
 
 func (b *Bot) cdnDownload(ctx context.Context, media *CDNMedia, aeskeyOverride string) ([]byte, error) {
@@ -592,16 +621,23 @@ func categorizeByExtension(filename string) string {
 	return "file"
 }
 
-func (b *Bot) sendText(ctx context.Context, userID, text, contextToken string) error {
+// sendText sends text in chunks and returns the server ID of the last chunk.
+// The text is remembered in the message cache under that ID.
+func (b *Bot) sendText(ctx context.Context, userID, text, contextToken string) (string, error) {
 	creds := b.getCreds()
-	chunks := chunkText(text, 4000)
-	for _, chunk := range chunks {
+	if creds == nil {
+		return "", fmt.Errorf("not logged in; call Login() first")
+	}
+	var id string
+	for _, chunk := range chunkText(text, 4000) {
 		msg := protocol.BuildTextMessage(userID, contextToken, chunk)
-		if err := b.client.SendMessage(ctx, creds.BaseURL, creds.Token, msg); err != nil {
-			return err
+		var err error
+		if id, err = b.client.SendMessageWithID(ctx, creds.BaseURL, creds.Token, msg); err != nil {
+			return "", err
 		}
 	}
-	return nil
+	b.messageCache.put(cachedMessage{id: id, text: text, kind: ContentText, fromBot: true})
+	return id, nil
 }
 
 func (b *Bot) rememberContext(wire *WireMessage) {
@@ -620,6 +656,7 @@ func (b *Bot) parseMessage(wire *WireMessage) *IncomingMessage {
 	}
 
 	msg := &IncomingMessage{
+		MessageID:    string(wire.MessageID),
 		UserID:       wire.FromUserID,
 		Text:         extractText(wire.ItemList),
 		Type:         detectType(wire.ItemList),
@@ -656,9 +693,19 @@ func (b *Bot) parseMessage(wire *WireMessage) *IncomingMessage {
 			})
 		}
 		if item.RefMsg != nil {
-			q := &QuotedMessage{Title: item.RefMsg.Title}
-			if item.RefMsg.MessageItem != nil && item.RefMsg.MessageItem.TextItem != nil {
-				q.Text = item.RefMsg.MessageItem.TextItem.Text
+			ref := item.RefMsg
+			q := &QuotedMessage{Title: ref.Title, MessageID: string(ref.SvrID), PartialText: ref.PartialText}
+			if ref.MessageItem != nil {
+				if q.MessageID == "" {
+					q.MessageID = string(ref.MessageItem.MsgID)
+				}
+				// type 0 is an empty placeholder item (ID-only quote).
+				if ref.MessageItem.Type != 0 {
+					q.Type = detectType([]MessageItem{*ref.MessageItem})
+				}
+				if ref.MessageItem.TextItem != nil {
+					q.Text = ref.MessageItem.TextItem.Text
+				}
 			}
 			msg.QuotedMessage = q
 		}
