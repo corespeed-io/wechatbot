@@ -37,6 +37,13 @@ impl WeChatBotError {
     pub fn is_session_expired(&self) -> bool {
         matches!(self, WeChatBotError::Api { errcode: -14, .. })
     }
+
+    /// Returns true for sendmessage `ret=-2`: no user message in the last
+    /// 24 hours, too many bot messages since the user's last message, or a
+    /// malformed payload.
+    pub fn is_send_rejected(&self) -> bool {
+        matches!(self, WeChatBotError::Api { errcode: -2, .. })
+    }
 }
 
 pub type Result<T> = std::result::Result<T, WeChatBotError>;

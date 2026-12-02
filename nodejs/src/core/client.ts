@@ -13,7 +13,8 @@ import {
   downloadFromUrl,
   silkToWav,
 } from '../media/index.js'
-import { MessageBuilder, MessageParser, type IncomingMessage } from '../message/index.js'
+import { MessageBuilder, MessageParser, type IncomingMessage, type MessageContentType } from '../message/index.js'
+import { MessageCache } from '../message/cache.js'
 import { MiddlewareEngine, type Middleware } from '../middleware/index.js'
 import { ContextStore, MessagePoller, MessageSender, TypingService } from '../messaging/index.js'
 import { ILinkApi } from '../protocol/api.js'
@@ -52,6 +53,13 @@ function resolveClientFetch(options: WeChatBotOptions, logger: Logger): FetchFun
   return undefined
 }
 
+const MEDIA_CONTENT_TYPE: Record<MediaType, MessageContentType> = {
+  [MediaType.IMAGE]: 'image',
+  [MediaType.VIDEO]: 'video',
+  [MediaType.FILE]: 'file',
+  [MediaType.VOICE]: 'voice',
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Configuration
 // ═══════════════════════════════════════════════════════════════════════
@@ -76,6 +84,25 @@ export interface WeChatBotOptions {
    */
   botAgent?: string
   /**
+   * How many recent messages (received and sent) to keep in memory, keyed by
+   * server message ID. Newer WeChat clients send only the ID of a quoted
+   * message; the SDK uses this cache to fill `quotedMessage.text`.
+   * Default 1000. Set 0 to disable.
+   */
+  messageCacheSize?: number
+  /**
+   * Deployment route tag, e.g. "10086". Sent as the `SKRouteTag` header and as
+   * `_cradle_hostname=g<routeTag>` on every iLink API URL. Leave unset unless
+   * WeChat gave you one.
+   */
+  routeTag?: string
+  /**
+   * Ask WeChat to require the PIN shown on the phone when binding (sends
+   * `bot_spam_business_data` with `verify_pin: 1`). Handle the PIN with
+   * `loginCallbacks.onVerifyCode`. Default false.
+   */
+  verifyPin?: boolean
+  /**
    * Custom fetch for every HTTP request: iLink API, CDN, and `{ url }` media
    * downloads. Use it to send traffic through a proxy, for example
    * `fetch: (url, init) => undiciFetch(url, { ...init, dispatcher: new ProxyAgent(proxyUrl) })`.
@@ -90,6 +117,18 @@ export interface WeChatBotOptions {
    * NODE_USE_ENV_PROXY=1 instead, or pass `fetch`.
    */
   proxy?: string | boolean
+}
+
+/** Result of a send. */
+export interface SendResult {
+  /**
+   * Server-assigned ID of the message, as a string (uint64). For long text
+   * split into chunks, the ID of the last chunk. Undefined when the server
+   * returned none.
+   */
+  messageId?: string
+  /** ID of the separate caption message, when a caption was sent. */
+  captionMessageId?: string
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -190,27 +229,34 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
   private readonly poller: MessagePoller
   private readonly sender: MessageSender
   private readonly typing: TypingService
+  private readonly messageCache: MessageCache
 
   // ── State ───────────────────────────────────────────────────────────
   private baseUrl: string
   private credentials?: Credentials
   private messageHandlers: Array<(msg: IncomingMessage) => void | Promise<void>> = []
   private runPromise: Promise<void> | null = null
+  private readonly loginCallbacks?: QrLoginCallbacks
 
   constructor(options: WeChatBotOptions = {}) {
     super()
 
     // Initialize foundational components
     this.baseUrl = options.baseUrl ?? DEFAULT_BASE_URL
+    this.loginCallbacks = options.loginCallbacks
     this.logger = options.logger ?? createLogger({ level: options.logLevel ?? 'info' })
     this.storage = resolveStorage(options)
 
     // Build the layered architecture
     this.fetchFn = resolveClientFetch(options, this.logger)
     this.http = new HttpClient({ logger: this.logger, fetch: this.fetchFn })
-    this.api = new ILinkApi(this.http, options.botAgent)
+    this.api = new ILinkApi(this.http, options.botAgent, {
+      routeTag: options.routeTag,
+      verifyPin: options.verifyPin,
+    })
     this.auth = new Authenticator(this.api, this.storage, this.logger)
     this.parser = new MessageParser()
+    this.messageCache = new MessageCache(options.messageCacheSize ?? 1000)
     this.middleware = new MiddlewareEngine()
     this.contextStore = new ContextStore(this.storage, this.logger)
     this.poller = new MessagePoller(this.api, this.storage, this.logger)
@@ -229,12 +275,13 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
   /**
    * Login to WeChat. Uses stored credentials if available, otherwise starts QR flow.
+   * `options.callbacks` override the constructor's `loginCallbacks` field by field.
    */
   async login(options: { force?: boolean; callbacks?: QrLoginCallbacks } = {}): Promise<Credentials> {
     const creds = await this.auth.login({
       force: options.force,
       baseUrl: this.baseUrl,
-      callbacks: options.callbacks,
+      callbacks: { ...this.loginCallbacks, ...options.callbacks },
     })
 
     this.setCredentials(creds)
@@ -315,17 +362,18 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
    *   // From URL (auto-download, auto-detect type)
    *   await bot.reply(msg, { url: 'https://example.com/image.jpg' })
    */
-  async reply(message: IncomingMessage, content: SendContent): Promise<void> {
+  async reply(message: IncomingMessage, content: SendContent): Promise<SendResult> {
     const creds = this.requireCredentials()
     this.contextStore.set(message.userId, message._contextToken)
 
-    await this.sendContent(
+    const result = await this.sendContent(
       message.userId,
       message._contextToken,
       content,
     )
 
     this.typing.stopTyping(creds.baseUrl, creds.token, message.userId).catch(() => {})
+    return result
   }
 
   /**
@@ -340,18 +388,18 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
    *   await bot.send(userId, { file: data, fileName: 'doc.pdf' })
    *   await bot.send(userId, { url: 'https://example.com/img.png' })
    */
-  async send(userId: string, content: SendContent): Promise<void> {
+  async send(userId: string, content: SendContent): Promise<SendResult> {
     const ctx = this.contextStore.get(userId)
     if (!ctx) throw new NoContextError(userId)
-    await this.sendContent(userId, ctx, content)
+    return this.sendContent(userId, ctx, content)
   }
 
   /**
    * Send a pre-built message payload (advanced use with MessageBuilder).
    */
-  async sendRaw(payload: ReturnType<MessageBuilder['build']>): Promise<void> {
+  async sendRaw(payload: ReturnType<MessageBuilder['build']>): Promise<SendResult> {
     const creds = this.requireCredentials()
-    await this.sender.sendRaw(creds.baseUrl, creds.token, payload)
+    return { messageId: await this.sender.sendRaw(creds.baseUrl, creds.token, payload) }
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -536,19 +584,17 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
     userId: string,
     contextToken: string,
     content: SendContent,
-  ): Promise<void> {
+  ): Promise<SendResult> {
     const creds = this.requireCredentials()
 
     // String shorthand → text
     if (typeof content === 'string') {
-      await this.sender.sendText(creds.baseUrl, creds.token, userId, content, contextToken)
-      return
+      return { messageId: await this.sendTrackedText(creds, userId, content, contextToken) }
     }
 
     // { text }
     if ('text' in content) {
-      await this.sender.sendText(creds.baseUrl, creds.token, userId, content.text, contextToken)
-      return
+      return { messageId: await this.sendTrackedText(creds, userId, content.text, contextToken) }
     }
 
     // { url } → download then re-route
@@ -564,48 +610,52 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
     // { image }
     if ('image' in content) {
-      await this.sendMediaBuffer(creds, userId, contextToken, content.image, MediaType.IMAGE, (builder, result) => {
+      return this.sendMediaBuffer(creds, userId, contextToken, content.image, MediaType.IMAGE, (builder, result) => {
         builder.image({ media: result.media, midSize: result.encryptedFileSize })
       }, content.caption)
-      return
     }
 
     // { video }
     if ('video' in content) {
-      await this.sendMediaBuffer(creds, userId, contextToken, content.video, MediaType.VIDEO, (builder, result) => {
+      return this.sendMediaBuffer(creds, userId, contextToken, content.video, MediaType.VIDEO, (builder, result) => {
         builder.video({ media: result.media, videoSize: result.encryptedFileSize })
       }, content.caption)
-      return
     }
 
     // { file, fileName } — auto-route by extension
-    if ('file' in content) {
-      const mime = getMimeFromFilename(content.fileName)
-      const category = categorizeByMime(mime)
+    const mime = getMimeFromFilename(content.fileName)
+    const category = categorizeByMime(mime)
 
-      if (category === 'image') {
-        return this.sendContent(userId, contextToken, {
-          image: content.file,
-          caption: content.caption,
-        })
-      }
-
-      if (category === 'video') {
-        return this.sendContent(userId, contextToken, {
-          video: content.file,
-          caption: content.caption,
-        })
-      }
-
-      // Generic file
-      if (content.caption) {
-        await this.sender.sendText(creds.baseUrl, creds.token, userId, content.caption, contextToken)
-      }
-      await this.sendMediaBuffer(creds, userId, contextToken, content.file, MediaType.FILE, (builder, result) => {
-        builder.file({ media: result.media, fileName: content.fileName, size: content.file.length })
+    if (category === 'image') {
+      return this.sendContent(userId, contextToken, {
+        image: content.file,
+        caption: content.caption,
       })
-      return
     }
+
+    if (category === 'video') {
+      return this.sendContent(userId, contextToken, {
+        video: content.file,
+        caption: content.caption,
+      })
+    }
+
+    // Generic file
+    return this.sendMediaBuffer(creds, userId, contextToken, content.file, MediaType.FILE, (builder, result) => {
+      builder.file({ media: result.media, fileName: content.fileName, size: content.file.length })
+    }, content.caption)
+  }
+
+  /** Send text and remember it in the message cache under its server ID. */
+  private async sendTrackedText(
+    creds: Credentials,
+    userId: string,
+    text: string,
+    contextToken: string,
+  ): Promise<string | undefined> {
+    const messageId = await this.sender.sendText(creds.baseUrl, creds.token, userId, text, contextToken)
+    this.messageCache.put(messageId, { text, type: 'text', fromBot: true })
+    return messageId
   }
 
   /**
@@ -619,19 +669,27 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
     mediaType: MediaType,
     buildItem: (builder: MessageBuilder, result: UploadResult) => void,
     caption?: string,
-  ): Promise<void> {
+  ): Promise<SendResult> {
     const result = await this.uploader.upload(creds.baseUrl, creds.token, {
       data,
       userId,
       mediaType,
     })
 
+    // iLink rejects a text item and a media item in one item_list
+    // ("invalid arguments"), so the caption goes first as its own message.
+    let captionMessageId: string | undefined
+    if (caption) {
+      captionMessageId = await this.sendTrackedText(creds, userId, caption, contextToken)
+    }
     const builder = MessageBuilder.to(userId, contextToken)
-    if (caption) builder.text(caption)
     buildItem(builder, result)
-    await this.sender.sendRaw(creds.baseUrl, creds.token, builder.build())
+    const messageId = await this.sender.sendRaw(creds.baseUrl, creds.token, builder.build())
+    const type = MEDIA_CONTENT_TYPE[mediaType]
+    this.messageCache.put(messageId, { text: `[${type}]`, type, fromBot: true })
 
     this.logger.info('Sent media', { userId, mediaType, size: data.length })
+    return { messageId, ...(captionMessageId ? { captionMessageId } : {}) }
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -648,6 +706,14 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
         // Parse to user-friendly format
         const incoming = this.parser.parse(wire)
         if (!incoming) continue
+
+        // Fill an ID-only quote from the cache, then remember this message
+        this.messageCache.resolve(incoming.quotedMessage)
+        this.messageCache.put(incoming.messageId, {
+          text: incoming.text,
+          type: incoming.type,
+          fromBot: false,
+        })
 
         // Run through middleware chain
         const ctx = await this.middleware.run(incoming)
