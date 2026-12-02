@@ -5,6 +5,8 @@ export interface HttpRequestOptions {
   body?: unknown
   timeoutMs?: number
   signal?: AbortSignal
+  /** Override the client's retry count for this request (0 = no retry). */
+  maxRetries?: number
 }
 
 export interface HttpResponse<T = unknown> {

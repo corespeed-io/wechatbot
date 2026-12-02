@@ -79,12 +79,25 @@ type LoginOptions struct {
 	OnExpired func()
 	// OnVerifyCode is called when the server requires a pairing code (the
 	// digits shown in WeChat on the user's phone). isRetry is true when a
-	// previously submitted code was rejected. Defaults to a stdin prompt.
+	// previously submitted code was rejected. Defaults to a stdin prompt when
+	// stdin is a terminal; otherwise login fails with an error.
 	OnVerifyCode func(isRetry bool) (string, error)
+}
+
+// StatusNeedsVerifyCode reports whether a QR status asks for the digits shown
+// on the phone. Any status containing "need_verifycode" does
+// (need_verifycode, confirmed_but_need_verifycode, ...), as upstream.
+func StatusNeedsVerifyCode(status string) bool {
+	return strings.Contains(status, "need_verifycode")
 }
 
 // readVerifyCode is the default pairing-code prompt: read a line from stdin.
 func readVerifyCode(isRetry bool) (string, error) {
+	if fi, err := os.Stdin.Stat(); err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return "", fmt.Errorf("WeChat asked for the pairing code shown on the phone, " +
+			"but no OnVerifyCode callback was given and stdin is not a terminal; " +
+			"set OnVerifyCode to supply the code")
+	}
 	prompt := "Enter the pairing code shown in WeChat on your phone: "
 	if isRetry {
 		prompt = "Code mismatch — enter the pairing code shown in WeChat again: "
@@ -196,7 +209,7 @@ func Login(ctx context.Context, client *protocol.Client, opts LoginOptions) (*Cr
 			}
 
 			// Pair-code challenge: ask the user for the digits shown in WeChat
-			if status.Status == "need_verifycode" {
+			if StatusNeedsVerifyCode(status.Status) {
 				isRetry := pendingVerifyCode != ""
 				prompt := opts.OnVerifyCode
 				if prompt == nil {
