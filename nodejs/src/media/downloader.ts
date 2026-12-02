@@ -1,5 +1,6 @@
 import { MediaError } from '../core/errors.js'
 import type { Logger } from '../logger/types.js'
+import { resolveFetch, type FetchFunction } from '../transport/fetch.js'
 import { CDN_BASE_URL, type CDNMedia } from '../protocol/types.js'
 import { decodeAesKey, decryptAesEcb } from './crypto.js'
 
@@ -8,12 +9,15 @@ import { decodeAesKey, decryptAesEcb } from './crypto.js'
  */
 export class MediaDownloader {
   private readonly logger: Logger
+  private readonly fetch: FetchFunction
 
   constructor(
     private readonly cdnBaseUrl: string = CDN_BASE_URL,
     logger: Logger,
+    fetchFn?: FetchFunction,
   ) {
     this.logger = logger.child('download')
+    this.fetch = resolveFetch(fetchFn)
   }
 
   /**
@@ -28,7 +32,7 @@ export class MediaDownloader {
 
     this.logger.debug('Downloading from CDN')
 
-    const response = await fetch(downloadUrl, {
+    const response = await this.fetch(downloadUrl, {
       signal: AbortSignal.timeout(60_000),
     })
 

@@ -57,6 +57,24 @@ const bot = new WeChatBot({
 })
 ```
 
+### Proxy
+
+Node's built-in `fetch` ignores `HTTPS_PROXY`. To send requests through a proxy:
+
+```ts
+// Node 22.21+ / 24.5+: built-in proxy support (process-wide)
+new WeChatBot({ proxy: 'http://127.0.0.1:7890' })
+new WeChatBot({ proxy: true }) // read HTTPS_PROXY / HTTP_PROXY / NO_PROXY
+
+// Any Node version: pass your own fetch, e.g. undici with a ProxyAgent
+import { fetch as undiciFetch, ProxyAgent } from 'undici'
+const dispatcher = new ProxyAgent('http://127.0.0.1:7890')
+new WeChatBot({ fetch: (url, init) => undiciFetch(url, { ...init, dispatcher }) })
+```
+
+You can also start Node with `NODE_USE_ENV_PROXY=1` and `HTTPS_PROXY` set. The
+custom `fetch` covers the iLink API, the CDN, and `{ url }` downloads.
+
 ## API Reference
 
 ### Lifecycle

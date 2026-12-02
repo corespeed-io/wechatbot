@@ -1,5 +1,6 @@
 import { ApiError, TransportError } from '../core/errors.js'
 import type { Logger } from '../logger/types.js'
+import { resolveFetch, type FetchFunction } from './fetch.js'
 import type { HttpRequestOptions, HttpResponse, RetryPolicy } from './types.js'
 
 const DEFAULT_RETRY_POLICY: RetryPolicy = {
@@ -23,8 +24,11 @@ export class HttpClient {
   private readonly retryPolicy: RetryPolicy
   private readonly logger: Logger
 
-  constructor(options: { logger: Logger; retryPolicy?: Partial<RetryPolicy> }) {
+  private readonly fetch: FetchFunction
+
+  constructor(options: { logger: Logger; retryPolicy?: Partial<RetryPolicy>; fetch?: FetchFunction }) {
     this.logger = options.logger.child('http')
+    this.fetch = resolveFetch(options.fetch)
     this.retryPolicy = { ...DEFAULT_RETRY_POLICY, ...options.retryPolicy }
   }
 
@@ -108,7 +112,7 @@ export class HttpClient {
 
     let response: Response
     try {
-      response = await fetch(url, {
+      response = await this.fetch(url, {
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,

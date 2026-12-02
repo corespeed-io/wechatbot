@@ -20,6 +20,37 @@ import { ILinkApi } from '../protocol/api.js'
 import { DEFAULT_BASE_URL, MediaType, type CDNMedia } from '../protocol/types.js'
 import { FileStorage, MemoryStorage, type Storage } from '../storage/index.js'
 import { HttpClient } from '../transport/http.js'
+import type { FetchFunction } from '../transport/fetch.js'
+import * as nodeHttp from 'node:http'
+
+/**
+ * Pick the fetch for a client. A custom `fetch` wins. `proxy` turns on
+ * Node's built-in proxy support for the global fetch, process-wide.
+ */
+function resolveClientFetch(options: WeChatBotOptions, logger: Logger): FetchFunction | undefined {
+  if (options.fetch) return options.fetch
+  if (!options.proxy) return undefined
+  const setGlobalProxyFromEnv = (nodeHttp as unknown as {
+    setGlobalProxyFromEnv?: (env?: Record<string, string | undefined>) => unknown
+  }).setGlobalProxyFromEnv
+  if (typeof setGlobalProxyFromEnv !== 'function') {
+    logger.warn(
+      `The proxy option needs Node 22.21+ or 24.5+ (running ${process.versions.node}). ` +
+        'Set NODE_USE_ENV_PROXY=1 with HTTPS_PROXY, or pass a custom fetch.',
+    )
+    return undefined
+  }
+  if (options.proxy === true) {
+    setGlobalProxyFromEnv()
+  } else {
+    setGlobalProxyFromEnv({
+      HTTP_PROXY: options.proxy,
+      HTTPS_PROXY: options.proxy,
+      NO_PROXY: process.env.NO_PROXY ?? process.env.no_proxy,
+    })
+  }
+  return undefined
+}
 
 // ═══════════════════════════════════════════════════════════════════════
 // Configuration
@@ -44,6 +75,21 @@ export interface WeChatBotOptions {
    * "WeChatBot/<version>".
    */
   botAgent?: string
+  /**
+   * Custom fetch for every HTTP request: iLink API, CDN, and `{ url }` media
+   * downloads. Use it to send traffic through a proxy, for example
+   * `fetch: (url, init) => undiciFetch(url, { ...init, dispatcher: new ProxyAgent(proxyUrl) })`.
+   * Overrides `proxy`.
+   */
+  fetch?: FetchFunction
+  /**
+   * Send all requests through an HTTP(S) proxy, e.g. "http://127.0.0.1:7890".
+   * `true` reads HTTPS_PROXY / HTTP_PROXY / NO_PROXY from the environment.
+   * Uses Node's built-in proxy support (`http.setGlobalProxyFromEnv`,
+   * Node 22.21+ / 24.5+), which is process-wide. On older Node, set
+   * NODE_USE_ENV_PROXY=1 instead, or pass `fetch`.
+   */
+  proxy?: string | boolean
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -135,6 +181,7 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
   // ── Internal services ───────────────────────────────────────────────
   private readonly http: HttpClient
+  private readonly fetchFn?: FetchFunction
   private readonly api: ILinkApi
   private readonly auth: Authenticator
   private readonly parser: MessageParser
@@ -159,7 +206,8 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
     this.storage = resolveStorage(options)
 
     // Build the layered architecture
-    this.http = new HttpClient({ logger: this.logger })
+    this.fetchFn = resolveClientFetch(options, this.logger)
+    this.http = new HttpClient({ logger: this.logger, fetch: this.fetchFn })
     this.api = new ILinkApi(this.http, options.botAgent)
     this.auth = new Authenticator(this.api, this.storage, this.logger)
     this.parser = new MessageParser()
@@ -168,8 +216,8 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
     this.poller = new MessagePoller(this.api, this.storage, this.logger)
     this.sender = new MessageSender(this.api, this.contextStore, this.logger)
     this.typing = new TypingService(this.api, this.contextStore, this.logger)
-    this.uploader = new MediaUploader(this.api, undefined, this.logger)
-    this.downloader = new MediaDownloader(undefined, this.logger)
+    this.uploader = new MediaUploader(this.api, undefined, this.logger, this.fetchFn)
+    this.downloader = new MediaDownloader(undefined, this.logger, this.fetchFn)
 
     // Wire up internal events
     this.setupPollerEvents()
@@ -505,7 +553,7 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
     // { url } → download then re-route
     if ('url' in content) {
-      const result = await downloadFromUrl(content.url, { logger: this.logger })
+      const result = await downloadFromUrl(content.url, { logger: this.logger, fetch: this.fetchFn })
       const fileName = content.fileName ?? result.filename
       return this.sendContent(userId, contextToken, {
         file: result.data,

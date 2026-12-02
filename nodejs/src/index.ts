@@ -55,6 +55,7 @@ export {
   typeFilterMiddleware,
 } from './middleware/builtins.js'
 export type { MessageContext, Middleware, NextFunction } from './middleware/types.js'
+export type { FetchFunction } from './transport/fetch.js'
 
 // ── Media ───────────────────────────────────────────────────────────────
 export { MediaDownloader, MediaUploader } from './media/index.js'
