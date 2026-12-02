@@ -25,6 +25,7 @@ pub mod cdn;
 pub mod crypto;
 pub mod error;
 pub mod protocol;
+pub mod quote;
 pub mod types;
 
 pub use bot::{BotOptions, MessageHandler, SendContent, WeChatBot};

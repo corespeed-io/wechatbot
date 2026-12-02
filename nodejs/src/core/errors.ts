@@ -34,6 +34,15 @@ export class ApiError extends WeChatBotError {
   get isSessionExpired(): boolean {
     return this.errcode === -14
   }
+
+  /**
+   * `ret=-2` from sendmessage. WeChat returns it when the bot may not message
+   * this user now: no message from the user in the last 24 hours, or too many
+   * bot messages since the user last wrote. It also covers malformed payloads.
+   */
+  get isSendRejected(): boolean {
+    return this.errcode === -2
+  }
 }
 
 /**

@@ -29,6 +29,12 @@ class ApiError(WeChatBotError):
     def is_session_expired(self) -> bool:
         return self.errcode == -14
 
+    @property
+    def is_send_rejected(self) -> bool:
+        """ret=-2 from sendmessage: no user message in 24 h, too many bot
+        messages since the user's last message, or a malformed payload."""
+        return self.errcode == -2
+
 
 class AuthError(WeChatBotError):
     """Authentication errors (QR expired, login failed, etc.)."""
