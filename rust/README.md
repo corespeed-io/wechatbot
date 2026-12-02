@@ -6,7 +6,7 @@ WeChat iLink Bot SDK for Rust — async, type-safe, zero-copy where possible.
 
 ```toml
 [dependencies]
-wechatbot = "0.1"
+wechatbot = "0.5"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -19,7 +19,7 @@ pure-Rust build with rustls, turn off the default features:
 
 ```toml
 [dependencies]
-wechatbot = { version = "0.4", default-features = false, features = ["rustls-tls"] }
+wechatbot = { version = "0.5", default-features = false, features = ["rustls-tls"] }
 ```
 
 ## Quick Start
