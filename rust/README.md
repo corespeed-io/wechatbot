@@ -69,6 +69,14 @@ let bot = WeChatBot::new(BotOptions {
     on_error: Some(Box::new(|err| {
         eprintln!("Error: {}", err);
     })),
+    // Digits WeChat shows on the phone. Without it, the SDK reads stdin, and
+    // fails when stdin is not a terminal.
+    on_verify_code: Some(Box::new(|_is_retry| read_pin_somehow())),
+    bot_agent: Some("MyApp/1.0".into()), // sent as base_info.bot_agent
+    message_cache_size: 1000,            // recent messages kept to fill quoted text; 0 disables
+    route_tag: None,                     // only if WeChat gave you one
+    verify_pin: false,                   // ask WeChat to require the phone PIN
+    ..Default::default()
 });
 ```
 
@@ -113,7 +121,10 @@ bot.on_message(Box::new(|msg| {
     }
 
     if let Some(ref quoted) = msg.quoted {
-        println!("Quoted: {:?}", quoted.title);
+        // Newer WeChat clients often send only the quoted message's ID. The bot
+        // fills `text` from its in-memory cache of recent messages when it can.
+        println!("Quoted {:?}: {:?}", quoted.message_id, quoted.text);
+        // quoted.from_bot, quoted.partial_text (part of the message was quoted)
     }
 })).await;
 ```
@@ -129,15 +140,28 @@ bot.send(user_id, "Hello").await?;
 
 // Typing indicator
 bot.send_typing(user_id).await?;
+
+// Get the server message ID back (a later quote of this message refers to it)
+let res = bot.reply_with_result(&msg, SendContent::Text("Hi".into())).await?;
+println!("{:?} {:?}", res.message_id, res.caption_message_id);
+let res = bot.send_with_result(user_id, SendContent::Text("Hi".into())).await?;
 ```
+
+A caption is sent as its own text message before the media, because WeChat
+rejects text and media in one message.
+
+WeChat renders bot text as Markdown, so `file_name.txt` can show as
+`filename.txt`. `wechatbot::protect_underscores(text)` replaces `_` outside
+code spans with the full-width `＿` (U+FF3F). Copied text then contains `＿`,
+so the SDK does not apply it automatically.
 
 ### Media Operations
 
 ```rust
 // Reply with media content
-bot.reply_media(&msg, SendContent::Image(png_bytes)).await?;
-bot.reply_media(&msg, SendContent::File { data, file_name: "report.pdf".into() }).await?;
-bot.reply_media(&msg, SendContent::Video(mp4_bytes)).await?;
+bot.reply_media(&msg, SendContent::Image { data: png_bytes, caption: None }).await?;
+bot.reply_media(&msg, SendContent::File { data, file_name: "report.pdf".into(), caption: None }).await?;
+bot.reply_media(&msg, SendContent::Video { data: mp4_bytes, caption: Some("Look".into()) }).await?;
 ```
 
 ```rust
@@ -178,6 +202,10 @@ match result {
         if errcode == -14 {
             // session expired — handled automatically
         }
+        if errcode == -2 {
+            // send rejected (e.is_send_rejected()): no user message in the last
+            // 24 hours, or too many bot messages since the user last wrote
+        }
     }
     Err(WeChatBotError::NoContext(user_id)) => {
         // no context_token for this user yet
@@ -215,7 +243,8 @@ All protocol types derive `Serialize` + `Deserialize` + `Clone` + `Debug`:
 WireMessage, WireMessageItem, CDNMedia, TextItem, ImageItem, ...
 
 // Parsed (user-friendly)
-IncomingMessage, ImageContent, VoiceContent, FileContent, VideoContent
+IncomingMessage, ImageContent, VoiceContent, FileContent, VideoContent,
+QuotedMessage, PartialText, SendResult
 
 // Auth
 Credentials
@@ -223,6 +252,11 @@ Credentials
 // Enums
 MessageType, MessageState, MessageItemType, ContentType, MediaType
 ```
+
+`MessageItemType` is `#[non_exhaustive]` and decodes unknown values as
+`Unknown`, so a new item type cannot break a `getupdates` batch. IDs
+(`message_id`, `msg_id`, `svr_id`) are `Option<String>` and keep uint64 values
+exact.
 
 ## Testing
 

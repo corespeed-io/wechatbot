@@ -54,8 +54,16 @@ bot = WeChatBot(
     on_scanned=lambda: print("Scanned!"),
     on_expired=lambda: print("Expired..."),
     on_error=lambda err: print(f"Error: {err}"),
+    on_verify_code=lambda is_retry: input("PIN: "),  # digits WeChat shows on the phone
+    bot_agent="MyApp/1.0",          # sent as base_info.bot_agent
+    message_cache_size=1000,        # recent messages kept to fill quoted text; 0 disables
+    route_tag=None,                 # deployment route tag, only if WeChat gave you one
+    verify_pin=False,               # ask WeChat to require the phone PIN when binding
 )
 ```
+
+Without `on_verify_code`, the SDK reads the PIN from stdin, and raises
+`AuthError` when stdin is not a terminal.
 
 ## API Reference
 
@@ -75,6 +83,35 @@ bot = WeChatBot(
 | `await bot.download(msg)` | Download media from incoming message |
 | `await bot.download_raw(media, aeskey)` | Download and decrypt a raw CDN media reference |
 | `await bot.upload(data, user_id, media_type)` | Upload file to CDN (does not send) |
+
+`reply`, `reply_media`, `send` and `send_media` return a `SendResult` with
+`message_id` (the server ID as a string; a later quote of this message refers
+to it) and `caption_message_id`. A caption goes out as its own text message
+before the media, because WeChat rejects text and media in one message.
+
+WeChat lets a bot message a user only within 24 hours of the user's last
+message, and only a few times before the user writes again. A rejected send
+raises `ApiError` with `is_send_rejected` true (`ret=-2`).
+
+### Quoted messages
+
+Newer WeChat clients often send only the ID of a quoted message. The SDK keeps
+the last `message_cache_size` received and sent messages in memory and fills
+`msg.quoted_message.text` when it has seen the quoted message. The quote also
+has `message_id`, `from_bot`, and `partial_text` (present when only part of the
+message was quoted). A restart clears the cache.
+
+### Underscores in text
+
+WeChat renders bot text as Markdown, so `file_name.txt` can show as
+`filename.txt`. `protect_underscores(text)` replaces `_` outside code spans
+with the full-width `＿` (U+FF3F). Copied text then contains `＿`, so the SDK
+does not apply it automatically.
+
+```python
+from wechatbot import protect_underscores
+await bot.reply(msg, protect_underscores("Saved EPS_manuscript_CN.pdf"))
+```
 
 ## Media Operations
 
@@ -133,6 +170,16 @@ class IncomingMessage:
     videos: list[VideoContent]
     quoted_message: QuotedMessage | None
     raw: dict
+    message_id: str | None    # server ID (uint64 as a string)
+
+@dataclass
+class QuotedMessage:
+    title: str | None
+    text: str | None
+    type: str | None
+    message_id: str | None
+    from_bot: bool | None
+    partial_text: dict | None
 ```
 
 ## AES-128-ECB Crypto
