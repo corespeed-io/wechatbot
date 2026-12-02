@@ -83,3 +83,6 @@ jobs:
         working-directory: rust
       - run: cargo test
         working-directory: rust
+      - name: Build without OpenSSL (rustls)
+        run: cargo check --no-default-features --features rustls-tls
+        working-directory: rust

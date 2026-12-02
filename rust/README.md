@@ -12,6 +12,16 @@ tokio = { version = "1", features = ["full"] }
 
 Requires Rust 2021 edition. Built on `tokio` + `reqwest`.
 
+### TLS backend
+
+The default build uses `native-tls`, which needs OpenSSL on Linux. For a
+pure-Rust build with rustls, turn off the default features:
+
+```toml
+[dependencies]
+wechatbot = { version = "0.4", default-features = false, features = ["rustls-tls"] }
+```
+
 ## Quick Start
 
 ```rust
