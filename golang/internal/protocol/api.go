@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,14 +20,40 @@ import (
 )
 
 const (
-	DefaultBaseURL    = "https://ilinkai.weixin.qq.com"
-	CDNBaseURL        = "https://novac2c.cdn.weixin.qq.com/c2c"
-	ChannelVersion    = "0.1.0"
+	DefaultBaseURL = "https://ilinkai.weixin.qq.com"
+	CDNBaseURL     = "https://novac2c.cdn.weixin.qq.com/c2c"
+	// SDKVersion is this Go module's own version.
+	SDKVersion = "0.2.0"
+	// UpstreamProtocolVersion is the openclaw-weixin release whose wire
+	// protocol this SDK implements. The server reads the first three numbers
+	// of channel_version as the openclaw-weixin version, so they must be this
+	// value, not the SDK version. Bump it after each upstream sync.
+	UpstreamProtocolVersion = "2.4.6"
+	// ChannelVersion is base_info.channel_version: upstream version first, our
+	// own version as a suffix that the server ignores.
+	ChannelVersion = UpstreamProtocolVersion + "/wechatbot-go-" + SDKVersion
 	// iLink-App-Id header value.
-	iLinkAppID        = "bot"
-	// iLink-App-ClientVersion header value (0x00MMNNPP for 0.1.0 = 256).
-	iLinkClientVer    = "256"
+	iLinkAppID = "bot"
+	// qrStatusTimeout bounds one get_qrcode_status long poll (server holds ~35 s).
+	qrStatusTimeout = 40 * time.Second
+	// SendRejectedHint explains sendmessage ret=-2 errors.
+	SendRejectedHint = "WeChat rejected the send (ret=-2). Usual causes: the user has not " +
+		"messaged the bot in the last 24 hours, or the bot sent too many messages since the " +
+		"user's last message. The user must message the bot again. A malformed item_list " +
+		"also returns ret=-2."
 )
+
+// iLinkClientVer is iLink-App-ClientVersion: the upstream version as 0x00MMNNPP.
+var iLinkClientVer = buildClientVersion(UpstreamProtocolVersion)
+
+func buildClientVersion(version string) string {
+	var n [3]int
+	for i, p := range strings.SplitN(version, ".", 3) {
+		v, _ := strconv.Atoi(p)
+		n[i] = v & 0xff
+	}
+	return strconv.Itoa(n[0]<<16 | n[1]<<8 | n[2])
+}
 
 // APIError is returned when the iLink API returns a non-zero ret or HTTP error.
 type APIError struct {
@@ -42,6 +69,13 @@ func (e *APIError) Error() string {
 // IsSessionExpired returns true if this error indicates session timeout.
 func (e *APIError) IsSessionExpired() bool {
 	return e.ErrCode == -14
+}
+
+// IsSendRejected reports ret=-2 from sendmessage: no user message in the last
+// 24 hours, too many bot messages since the user's last message, or a
+// malformed payload.
+func (e *APIError) IsSendRejected() bool {
+	return e.ErrCode == -2
 }
 
 // RandomWechatUIN generates the X-WECHAT-UIN header value.
@@ -72,7 +106,7 @@ func AuthHeaders(token string) http.Header {
 
 // DefaultBotAgent is used when no bot_agent is configured or the configured
 // value is invalid.
-const DefaultBotAgent = "WeChatBot/" + ChannelVersion
+const DefaultBotAgent = "WeChatBot/" + SDKVersion
 
 // Maximum length (bytes) of the sanitized bot_agent string.
 const botAgentMaxLen = 256
@@ -124,8 +158,8 @@ func (c *Client) baseInfo() map[string]string {
 
 // QRCodeResponse from get_bot_qrcode.
 type QRCodeResponse struct {
-	QRCode         string `json:"qrcode"`
-	QRCodeImgURL   string `json:"qrcode_img_content"`
+	QRCode       string `json:"qrcode"`
+	QRCodeImgURL string `json:"qrcode_img_content"`
 }
 
 // QRStatusResponse from get_qrcode_status.
@@ -190,17 +224,26 @@ func (c *Client) PollQRStatus(ctx context.Context, baseURL, qrcode, verifyCode s
 	if verifyCode != "" {
 		u += "&verify_code=" + url.QueryEscape(verifyCode)
 	}
-	req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
+	pollCtx, cancel := context.WithTimeout(ctx, qrStatusTimeout)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(pollCtx, "GET", u, nil)
 	for k, v := range CommonHeaders() {
 		req.Header[k] = v
 	}
+	// Long poll: a timeout or network error means "no change yet", as upstream.
+	wait := &QRStatusResponse{Status: "wait"}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return wait, nil
 	}
 	defer resp.Body.Close()
 	var result QRStatusResponse
-	json.NewDecoder(resp.Body).Decode(&result)
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || result.Status == "" {
+		return wait, nil
+	}
 	return &result, nil
 }
 
@@ -271,6 +314,12 @@ func (c *Client) SendMessage(ctx context.Context, baseURL, token string, msg int
 		"base_info": c.baseInfo(),
 	}
 	_, err := c.apiPost(ctx, baseURL, "/ilink/bot/sendmessage", token, body, 15*time.Second)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.IsSendRejected() {
+		withHint := *apiErr
+		withHint.Message = apiErr.Message + " — " + SendRejectedHint
+		return &withHint
+	}
 	return err
 }
 
@@ -293,10 +342,10 @@ func (c *Client) GetConfig(ctx context.Context, baseURL, token, userID, contextT
 // SendTyping sends or cancels the typing indicator.
 func (c *Client) SendTyping(ctx context.Context, baseURL, token, userID, ticket string, status int) error {
 	body := map[string]interface{}{
-		"ilink_user_id":  userID,
-		"typing_ticket":  ticket,
-		"status":         status,
-		"base_info":      c.baseInfo(),
+		"ilink_user_id": userID,
+		"typing_ticket": ticket,
+		"status":        status,
+		"base_info":     c.baseInfo(),
 	}
 	_, err := c.apiPost(ctx, baseURL, "/ilink/bot/sendtyping", token, body, 15*time.Second)
 	return err
@@ -336,21 +385,21 @@ type GetUploadURLResponse struct {
 	UploadParam      string `json:"upload_param"`
 	ThumbUploadParam string `json:"thumb_upload_param,omitempty"`
 	// Complete upload URL returned by server; when set, use directly instead of building from UploadParam.
-	UploadFullURL    string `json:"upload_full_url,omitempty"`
+	UploadFullURL string `json:"upload_full_url,omitempty"`
 }
 
 // GetUploadURL requests an upload URL for CDN media upload.
 func (c *Client) GetUploadURL(ctx context.Context, baseURL, token string, req GetUploadURLRequest) (*GetUploadURLResponse, error) {
 	body := map[string]interface{}{
-		"filekey":        req.FileKey,
-		"media_type":     req.MediaType,
-		"to_user_id":     req.ToUserID,
-		"rawsize":        req.RawSize,
-		"rawfilemd5":     req.RawFileMD5,
-		"filesize":       req.FileSize,
-		"no_need_thumb":  req.NoNeedThumb,
-		"aeskey":         req.AESKey,
-		"base_info":      c.baseInfo(),
+		"filekey":       req.FileKey,
+		"media_type":    req.MediaType,
+		"to_user_id":    req.ToUserID,
+		"rawsize":       req.RawSize,
+		"rawfilemd5":    req.RawFileMD5,
+		"filesize":      req.FileSize,
+		"no_need_thumb": req.NoNeedThumb,
+		"aeskey":        req.AESKey,
+		"base_info":     c.baseInfo(),
 	}
 	raw, err := c.apiPost(ctx, baseURL, "/ilink/bot/getuploadurl", token, body, 15*time.Second)
 	if err != nil {

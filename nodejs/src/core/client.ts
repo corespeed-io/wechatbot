@@ -149,12 +149,14 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
   private credentials?: Credentials
   private messageHandlers: Array<(msg: IncomingMessage) => void | Promise<void>> = []
   private runPromise: Promise<void> | null = null
+  private readonly loginCallbacks?: QrLoginCallbacks
 
   constructor(options: WeChatBotOptions = {}) {
     super()
 
     // Initialize foundational components
     this.baseUrl = options.baseUrl ?? DEFAULT_BASE_URL
+    this.loginCallbacks = options.loginCallbacks
     this.logger = options.logger ?? createLogger({ level: options.logLevel ?? 'info' })
     this.storage = resolveStorage(options)
 
@@ -181,12 +183,13 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
   /**
    * Login to WeChat. Uses stored credentials if available, otherwise starts QR flow.
+   * `options.callbacks` override the constructor's `loginCallbacks` field by field.
    */
   async login(options: { force?: boolean; callbacks?: QrLoginCallbacks } = {}): Promise<Credentials> {
     const creds = await this.auth.login({
       force: options.force,
       baseUrl: this.baseUrl,
-      callbacks: options.callbacks,
+      callbacks: { ...this.loginCallbacks, ...options.callbacks },
     })
 
     this.setCredentials(creds)
@@ -578,8 +581,12 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
       mediaType,
     })
 
+    // iLink rejects a text item and a media item in one item_list
+    // ("invalid arguments"), so the caption goes first as its own message.
+    if (caption) {
+      await this.sender.sendText(creds.baseUrl, creds.token, userId, caption, contextToken)
+    }
     const builder = MessageBuilder.to(userId, contextToken)
-    if (caption) builder.text(caption)
     buildItem(builder, result)
     await this.sender.sendRaw(creds.baseUrl, creds.token, builder.build())
 

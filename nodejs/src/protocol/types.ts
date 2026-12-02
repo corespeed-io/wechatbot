@@ -22,7 +22,22 @@ function readVersionFromPackageJson(): string {
   }
 }
 
-export const CHANNEL_VERSION = readVersionFromPackageJson()
+/** This SDK's own package version. */
+export const SDK_VERSION = readVersionFromPackageJson()
+
+/**
+ * The openclaw-weixin release whose wire protocol this SDK implements.
+ * The server reads the first three numbers of `channel_version` as the
+ * openclaw-weixin version, so they must be this value — not the SDK version.
+ * Bump it after each upstream sync (see docs/protocol.md).
+ */
+export const UPSTREAM_PROTOCOL_VERSION = '2.4.6'
+
+/**
+ * `base_info.channel_version`: upstream version first, our own version as a
+ * suffix that the server ignores, e.g. `2.4.6/wechatbot-node-2.2.0`.
+ */
+export const CHANNEL_VERSION = `${UPSTREAM_PROTOCOL_VERSION}/wechatbot-node-${SDK_VERSION}`
 
 // ── Enums ──────────────────────────────────────────────────────────────
 
@@ -200,6 +215,7 @@ export interface QrStatusResponse {
     | 'scaned_but_redirect'
     | 'binded_redirect'
     | 'need_verifycode'
+    | 'confirmed_but_need_verifycode'
     | 'verify_code_blocked'
   bot_token?: string
   ilink_bot_id?: string

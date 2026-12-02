@@ -19,8 +19,23 @@ use serde_json::json;
 /// Message handler callback type.
 pub type MessageHandler = Box<dyn Fn(&IncomingMessage) + Send + Sync>;
 
+/// Any QR status containing `need_verifycode` asks for the digits shown on the
+/// phone (`need_verifycode`, `confirmed_but_need_verifycode`, ...), as upstream.
+pub fn status_needs_verify_code(status: &str) -> bool {
+    status.contains("need_verifycode")
+}
+
 /// Default pairing-code prompt: read a line from stdin without blocking the runtime.
 async fn read_verify_code_from_stdin(is_retry: bool) -> Result<String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Err(WeChatBotError::Auth(
+            "WeChat asked for the pairing code shown on the phone, but no on_verify_code \
+             callback was given and stdin is not a terminal; set on_verify_code to supply \
+             the code"
+                .to_string(),
+        ));
+    }
     tokio::task::spawn_blocking(move || -> Result<String> {
         use std::io::{BufRead, Write};
         let prompt = if is_retry {
@@ -50,7 +65,8 @@ pub struct BotOptions {
     pub bot_agent: Option<String>,
     /// Called when the server requires a pairing code (the digits shown in
     /// WeChat on the user's phone). The argument is true when a previously
-    /// submitted code was rejected. Defaults to a stdin prompt.
+    /// submitted code was rejected. Defaults to a stdin prompt when stdin is a
+    /// terminal; otherwise login fails with an auth error.
     pub on_verify_code: Option<Box<dyn Fn(bool) -> String + Send + Sync>>,
 }
 
@@ -184,7 +200,7 @@ impl WeChatBot {
                 }
 
                 // Pair-code challenge: ask the user for the digits shown in WeChat
-                if status.status == "need_verifycode" {
+                if status_needs_verify_code(&status.status) {
                     let is_retry = pending_verify_code.is_some();
                     let code = match self.on_verify_code {
                         Some(ref cb) => cb(is_retry),
@@ -471,10 +487,12 @@ impl WeChatBot {
                     let result = self
                         .cdn_upload(&base_url, &token, &data, user_id, 1)
                         .await?;
-                    let mut items = Vec::new();
+                    // iLink rejects a text item and a media item in one item_list
+                    // ("invalid arguments"), so the caption goes first as its own message.
                     if let Some(cap) = caption {
-                        items.push(json!({"type": 1, "text_item": {"text": cap}}));
+                        self.send_text(user_id, &cap, context_token).await?;
                     }
+                    let mut items = Vec::new();
                     items.push(json!({"type": 2, "image_item": {
                         "media": cdn_media_json(&result.media),
                         "mid_size": result.encrypted_file_size,
@@ -486,10 +504,12 @@ impl WeChatBot {
                     let result = self
                         .cdn_upload(&base_url, &token, &data, user_id, 2)
                         .await?;
-                    let mut items = Vec::new();
+                    // iLink rejects a text item and a media item in one item_list
+                    // ("invalid arguments"), so the caption goes first as its own message.
                     if let Some(cap) = caption {
-                        items.push(json!({"type": 1, "text_item": {"text": cap}}));
+                        self.send_text(user_id, &cap, context_token).await?;
                     }
+                    let mut items = Vec::new();
                     items.push(json!({"type": 5, "video_item": {
                         "media": cdn_media_json(&result.media),
                         "video_size": result.encrypted_file_size,
@@ -752,6 +772,15 @@ fn chrono_now() -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn needs_verify_code_matches_every_variant() {
+        assert!(status_needs_verify_code("need_verifycode"));
+        assert!(status_needs_verify_code("confirmed_but_need_verifycode"));
+        assert!(!status_needs_verify_code("confirmed"));
+        assert!(!status_needs_verify_code("verify_code_blocked"));
+    }
+
     use super::*;
 
     #[test]

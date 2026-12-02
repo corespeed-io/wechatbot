@@ -421,11 +421,11 @@ class WeChatBot:
     ) -> None:
         creds = self._require_creds()
         result = await self._cdn_upload(creds, data, user_id, media_type)
-        items: list[dict[str, Any]] = []
+        # iLink rejects a text item and a media item in one item_list
+        # ("invalid arguments"), so the caption goes first as its own message.
         if caption:
-            items.append({"type": int(MessageItemType.TEXT), "text_item": {"text": caption}})
-        items.append(build_item(result))
-        msg = self._api.build_media_message(user_id, context_token, items)
+            await self._send_text(user_id, caption, context_token)
+        msg = self._api.build_media_message(user_id, context_token, [build_item(result)])
         await self._api.send_message(creds.base_url, creds.token, msg)
         self._log(f"Sent media type={media_type} to {user_id} ({len(data)} bytes)")
 

@@ -28,13 +28,13 @@ type MessageHandler func(msg *IncomingMessage)
 
 // Options configures a Bot instance.
 type Options struct {
-	BaseURL      string
-	CredPath     string
-	LogLevel     string // "debug", "info", "warn", "error", "silent"
-	OnQRURL      func(url string)
-	OnScanned    func()
-	OnExpired    func()
-	OnError      func(err error)
+	BaseURL   string
+	CredPath  string
+	LogLevel  string // "debug", "info", "warn", "error", "silent"
+	OnQRURL   func(url string)
+	OnScanned func()
+	OnExpired func()
+	OnError   func(err error)
 	// OnVerifyCode is called when the server requires a pairing code (the
 	// digits shown in WeChat on the user's phone). isRetry is true when a
 	// previously submitted code was rejected. Defaults to a stdin prompt.
@@ -42,7 +42,7 @@ type Options struct {
 	// BotAgent identifies the app driving this bot, sent as base_info.bot_agent
 	// on every API request (e.g. "MyApp/1.2 (prod)"). Invalid values fall back
 	// to protocol.DefaultBotAgent.
-	BotAgent     string
+	BotAgent string
 }
 
 // Bot is the main WeChat bot client.
@@ -78,9 +78,9 @@ func New(opts ...Options) *Bot {
 // Login performs QR code login or loads stored credentials.
 func (b *Bot) Login(ctx context.Context, force bool) (*Credentials, error) {
 	creds, err := auth.Login(ctx, b.client, auth.LoginOptions{
-		BaseURL:   b.opts.BaseURL,
-		CredPath:  b.opts.CredPath,
-		Force:     force,
+		BaseURL:      b.opts.BaseURL,
+		CredPath:     b.opts.CredPath,
+		Force:        force,
 		OnQRURL:      b.opts.OnQRURL,
 		OnScanned:    b.opts.OnScanned,
 		OnExpired:    b.opts.OnExpired,
@@ -380,18 +380,19 @@ func (b *Bot) sendContent(ctx context.Context, userID, contextToken string, cont
 		if err != nil {
 			return err
 		}
-		items := []map[string]interface{}{}
+		// iLink rejects a text item and a media item in one item_list
+		// ("invalid arguments"), so the caption goes first as its own message.
 		if content.Caption != "" {
-			items = append(items, map[string]interface{}{
-				"type": 1, "text_item": map[string]string{"text": content.Caption},
-			})
+			if err := b.sendText(ctx, userID, content.Caption, contextToken); err != nil {
+				return err
+			}
 		}
-		items = append(items, map[string]interface{}{
+		items := []map[string]interface{}{{
 			"type": 2, "image_item": map[string]interface{}{
 				"media":    cdnMediaMap(&result.Media),
 				"mid_size": result.EncryptedFileSize,
 			},
-		})
+		}}
 		msg := protocol.BuildMediaMessage(userID, contextToken, items)
 		return b.client.SendMessage(ctx, creds.BaseURL, creds.Token, msg)
 	}
@@ -402,18 +403,19 @@ func (b *Bot) sendContent(ctx context.Context, userID, contextToken string, cont
 		if err != nil {
 			return err
 		}
-		items := []map[string]interface{}{}
+		// iLink rejects a text item and a media item in one item_list
+		// ("invalid arguments"), so the caption goes first as its own message.
 		if content.Caption != "" {
-			items = append(items, map[string]interface{}{
-				"type": 1, "text_item": map[string]string{"text": content.Caption},
-			})
+			if err := b.sendText(ctx, userID, content.Caption, contextToken); err != nil {
+				return err
+			}
 		}
-		items = append(items, map[string]interface{}{
+		items := []map[string]interface{}{{
 			"type": 5, "video_item": map[string]interface{}{
 				"media":      cdnMediaMap(&result.Media),
 				"video_size": result.EncryptedFileSize,
 			},
-		})
+		}}
 		msg := protocol.BuildMediaMessage(userID, contextToken, items)
 		return b.client.SendMessage(ctx, creds.BaseURL, creds.Token, msg)
 	}

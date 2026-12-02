@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -20,19 +21,40 @@ from .types import MediaType, MessageItemType, MessageState, MessageType
 DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
 CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
 
-# Read version from package metadata; fall back to pyproject.toml parsing
+# This SDK's own package version.
 try:
-    CHANNEL_VERSION = pkg_version("wechatbot-sdk")
+    SDK_VERSION = pkg_version("wechatbot-sdk")
 except Exception:
-    CHANNEL_VERSION = "0.1.0"
+    SDK_VERSION = "0.0.0"
+
+# The openclaw-weixin release whose wire protocol this SDK implements. The
+# server reads the first three numbers of channel_version as the openclaw-weixin
+# version, so they must be this value, not the SDK version. Bump it after each
+# upstream sync (see docs/protocol.md).
+UPSTREAM_PROTOCOL_VERSION = "2.4.6"
+
+# base_info.channel_version: upstream version first, our version as a suffix
+# that the server ignores, e.g. "2.4.6/wechatbot-python-0.3.0".
+CHANNEL_VERSION = f"{UPSTREAM_PROTOCOL_VERSION}/wechatbot-python-{SDK_VERSION}"
+
+# Client timeout for one get_qrcode_status long poll (the server holds ~35 s).
+QR_STATUS_TIMEOUT_SECS = 40
+
+# Explanation appended to sendmessage ret=-2 errors.
+SEND_REJECTED_HINT = (
+    "WeChat rejected the send (ret=-2). Usual causes: the user has not messaged "
+    "the bot in the last 24 hours, or the bot sent too many messages since the "
+    "user's last message. The user must message the bot again. A malformed "
+    "item_list also returns ret=-2."
+)
 
 # iLink-App-Id header value
 ILINK_APP_ID = "bot"
 
 
 def _build_client_version() -> str:
-    """Encode version as 0x00MMNNPP uint32 string."""
-    parts = CHANNEL_VERSION.split(".")
+    """Encode the upstream version as a 0x00MMNNPP uint32 string."""
+    parts = UPSTREAM_PROTOCOL_VERSION.split(".")
     try:
         major = int(parts[0]) & 0xFF if len(parts) > 0 else 0
         minor = int(parts[1]) & 0xFF if len(parts) > 1 else 0
@@ -69,7 +91,7 @@ def auth_headers(token: str) -> dict[str, str]:
 
 
 # Default bot_agent when none is configured or the configured value is invalid.
-DEFAULT_BOT_AGENT = f"WeChatBot/{CHANNEL_VERSION}"
+DEFAULT_BOT_AGENT = f"WeChatBot/{SDK_VERSION}"
 
 # Maximum length (bytes) of the sanitized bot_agent string.
 _BOT_AGENT_MAX_LEN = 256
@@ -157,11 +179,14 @@ class ILinkApi:
         url = f"{base_url}/ilink/bot/get_qrcode_status?qrcode={quote(qrcode, safe='')}"
         if verify_code:
             url += f"&verify_code={quote(verify_code, safe='')}"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                url, headers=_common_headers()
-            ) as resp:
-                return await _parse_response(resp, "get_qrcode_status")
+        # Long poll: a timeout or network error means "no change yet", as upstream.
+        timeout = aiohttp.ClientTimeout(total=QR_STATUS_TIMEOUT_SECS)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=_common_headers()) as resp:
+                    return await _parse_response(resp, "get_qrcode_status")
+        except (asyncio.TimeoutError, aiohttp.ClientError):
+            return {"status": "wait"}
 
     async def get_updates(
         self, base_url: str, token: str, cursor: str
@@ -173,7 +198,17 @@ class ILinkApi:
         self, base_url: str, token: str, msg: dict[str, Any]
     ) -> dict[str, Any]:
         body = {"msg": msg, "base_info": self._base_info()}
-        return await self._post(base_url, "/ilink/bot/sendmessage", token, body)
+        try:
+            return await self._post(base_url, "/ilink/bot/sendmessage", token, body)
+        except ApiError as e:
+            if e.is_send_rejected:
+                raise ApiError(
+                    f"{e} — {SEND_REJECTED_HINT}",
+                    http_status=e.http_status,
+                    errcode=e.errcode,
+                    payload=e.payload,
+                ) from e
+            raise
 
     async def get_config(
         self, base_url: str, token: str, user_id: str, context_token: str
