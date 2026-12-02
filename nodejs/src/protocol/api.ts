@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { ApiError } from '../core/errors.js'
 import type { HttpClient } from '../transport/http.js'
 import { sanitizeBotAgent } from './bot-agent.js'
 import { buildAuthHeaders, buildCommonHeaders } from './headers.js'
@@ -17,6 +18,16 @@ import {
   type SendMessageRequest,
   type WireMessageItem,
 } from './types.js'
+
+/** Explanation appended to sendmessage `ret=-2` errors. */
+export const SEND_REJECTED_HINT =
+  'WeChat rejected the send (ret=-2). Usual causes: the user has not messaged ' +
+  'the bot in the last 24 hours, or the bot sent too many messages since the ' +
+  "user's last message. The user must message the bot again. A malformed " +
+  'item_list also returns ret=-2.'
+
+/** Client timeout for one `get_qrcode_status` long poll. */
+const QR_STATUS_TIMEOUT_MS = 40_000
 
 /**
  * Low-level iLink API calls.
@@ -68,7 +79,17 @@ export class ILinkApi {
     if (verifyCode) {
       path += `&verify_code=${encodeURIComponent(verifyCode)}`
     }
-    return this.http.apiGet<QrStatusResponse>(baseUrl, path, buildCommonHeaders())
+    try {
+      // The server holds this long poll for ~30–35 s. Wait longer than that,
+      // and treat a timeout or network error as `wait` (same as upstream).
+      return await this.http.apiGet<QrStatusResponse>(baseUrl, path, buildCommonHeaders(), {
+        timeoutMs: QR_STATUS_TIMEOUT_MS,
+        maxRetries: 0,
+      })
+    } catch (error) {
+      if (error instanceof ApiError) throw error
+      return { status: 'wait' }
+    }
   }
 
   // ── Messages ──────────────────────────────────────────────────────────
@@ -93,12 +114,23 @@ export class ILinkApi {
     token: string,
     msg: SendMessageRequest['msg'],
   ): Promise<Record<string, unknown>> {
-    return this.http.apiPost<Record<string, unknown>>(
-      baseUrl,
-      '/ilink/bot/sendmessage',
-      { msg, base_info: this.baseInfo() },
-      buildAuthHeaders(token),
-    )
+    try {
+      return await this.http.apiPost<Record<string, unknown>>(
+        baseUrl,
+        '/ilink/bot/sendmessage',
+        { msg, base_info: this.baseInfo() },
+        buildAuthHeaders(token),
+      )
+    } catch (error) {
+      if (error instanceof ApiError && error.isSendRejected) {
+        throw new ApiError(`${error.message} — ${SEND_REJECTED_HINT}`, {
+          httpStatus: error.httpStatus,
+          errcode: error.errcode,
+          payload: error.payload,
+        })
+      }
+      throw error
+    }
   }
 
   // ── Typing ────────────────────────────────────────────────────────────

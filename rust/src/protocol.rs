@@ -14,14 +14,47 @@ use crate::types::*;
 
 pub const DEFAULT_BASE_URL: &str = "https://ilinkai.weixin.qq.com";
 pub const CDN_BASE_URL: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
-pub const CHANNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// This crate's own version.
+pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The openclaw-weixin release whose wire protocol this SDK implements.
+/// Kept as a macro so `CHANNEL_VERSION` can be built with `concat!`.
+macro_rules! upstream_protocol_version {
+    () => {
+        "2.4.6"
+    };
+}
+
+/// The openclaw-weixin release whose wire protocol this SDK implements.
+///
+/// The server reads the first three numbers of `channel_version` as the
+/// openclaw-weixin version, so they must be this value, not the SDK version.
+/// Bump it after each upstream sync (see docs/protocol.md).
+pub const UPSTREAM_PROTOCOL_VERSION: &str = upstream_protocol_version!();
+
+/// `base_info.channel_version`: upstream version first, our own version as a
+/// suffix that the server ignores, e.g. `2.4.6/wechatbot-rust-0.4.0`.
+pub const CHANNEL_VERSION: &str = concat!(
+    upstream_protocol_version!(),
+    "/wechatbot-rust-",
+    env!("CARGO_PKG_VERSION")
+);
 
 /// iLink-App-Id header value.
 const ILINK_APP_ID: &str = "bot";
 
-/// Build iLink-App-ClientVersion from the crate version (0x00MMNNPP).
-fn build_client_version() -> String {
-    let version = env!("CARGO_PKG_VERSION");
+/// Client timeout for one `get_qrcode_status` long poll (server holds ~35 s).
+const QR_STATUS_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Explanation appended to sendmessage `ret=-2` errors.
+pub const SEND_REJECTED_HINT: &str = "WeChat rejected the send (ret=-2). Usual causes: \
+the user has not messaged the bot in the last 24 hours, or the bot sent too many messages \
+since the user's last message. The user must message the bot again. A malformed item_list \
+also returns ret=-2.";
+
+/// Build iLink-App-ClientVersion from the upstream version (0x00MMNNPP).
+pub(crate) fn build_client_version() -> String {
+    let version = UPSTREAM_PROTOCOL_VERSION;
     let parts: Vec<u32> = version.split('.').filter_map(|p| p.parse().ok()).collect();
     let major = parts.first().copied().unwrap_or(0) & 0xff;
     let minor = parts.get(1).copied().unwrap_or(0) & 0xff;
@@ -32,7 +65,7 @@ fn build_client_version() -> String {
 
 /// Default `bot_agent` when none is configured or the configured value is invalid.
 pub fn default_bot_agent() -> String {
-    format!("WeChatBot/{}", CHANNEL_VERSION)
+    format!("WeChatBot/{}", SDK_VERSION)
 }
 
 /// Maximum length (bytes) of the sanitized `bot_agent` string.
@@ -116,6 +149,24 @@ pub fn sanitize_bot_agent(raw: Option<&str>) -> String {
 
 #[cfg(test)]
 mod bot_agent_tests {
+
+    #[test]
+    fn channel_version_starts_with_upstream_version() {
+        assert_eq!(
+            CHANNEL_VERSION,
+            format!("{UPSTREAM_PROTOCOL_VERSION}/wechatbot-rust-{SDK_VERSION}")
+        );
+        assert_eq!(default_bot_agent(), format!("WeChatBot/{SDK_VERSION}"));
+        let n: Vec<u32> = UPSTREAM_PROTOCOL_VERSION
+            .split('.')
+            .map(|p| p.parse().unwrap())
+            .collect();
+        assert_eq!(
+            build_client_version(),
+            ((n[0] << 16) | (n[1] << 8) | n[2]).to_string()
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -179,7 +230,7 @@ pub struct QrCodeResponse {
 }
 
 /// QR status response.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct QrStatusResponse {
     pub status: String,
     pub bot_token: Option<String>,
@@ -278,14 +329,24 @@ impl ILinkClient {
         if let Some(code) = verify_code {
             url.push_str(&format!("&verify_code={}", urlencoding::encode(code)));
         }
-        let resp = self
+        // Long poll: a timeout or network error means "no change yet", as upstream.
+        let wait = || QrStatusResponse {
+            status: "wait".to_string(),
+            ..Default::default()
+        };
+        let resp = match self
             .http
             .get(&url)
             .header("iLink-App-Id", ILINK_APP_ID)
             .header("iLink-App-ClientVersion", build_client_version())
+            .timeout(QR_STATUS_TIMEOUT)
             .send()
-            .await?;
-        Ok(resp.json().await?)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(_) => return Ok(wait()),
+        };
+        Ok(resp.json().await.unwrap_or_else(|_| wait()))
     }
 
     pub async fn get_updates(
@@ -321,9 +382,22 @@ impl ILinkClient {
             "msg": msg,
             "base_info": self.base_info()
         });
-        self.api_post(base_url, "/ilink/bot/sendmessage", token, &body, 15)
-            .await?;
-        Ok(())
+        match self
+            .api_post(base_url, "/ilink/bot/sendmessage", token, &body, 15)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(WeChatBotError::Api {
+                message,
+                http_status,
+                errcode: -2,
+            }) => Err(WeChatBotError::Api {
+                message: format!("{message} — {SEND_REJECTED_HINT}"),
+                http_status,
+                errcode: -2,
+            }),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn get_config(

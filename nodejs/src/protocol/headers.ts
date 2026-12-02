@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { CHANNEL_VERSION } from './types.js'
+import { UPSTREAM_PROTOCOL_VERSION } from './types.js'
 
 /**
  * Generate the X-WECHAT-UIN header value.
@@ -29,7 +29,7 @@ function buildClientVersion(version: string): number {
   return ((major & 0xff) << 16) | ((minor & 0xff) << 8) | (patch & 0xff)
 }
 
-const ILINK_APP_CLIENT_VERSION: string = String(buildClientVersion(CHANNEL_VERSION))
+const ILINK_APP_CLIENT_VERSION: string = String(buildClientVersion(UPSTREAM_PROTOCOL_VERSION))
 
 /**
  * Build common headers included in both GET and POST requests.
