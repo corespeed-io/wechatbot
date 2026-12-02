@@ -22,7 +22,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
+      # npm 10 (bundled with Node 22) crashes in its peer resolver on
+      # vitest 4 ("Cannot read properties of null (reading 'edgesOut')").
+      - run: npx --yes npm@11 install
       - run: npm run build
       - run: npx vitest run
         env:
