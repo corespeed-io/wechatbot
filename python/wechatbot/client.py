@@ -82,6 +82,8 @@ class WeChatBot:
         on_verify_code: Callable[[bool], str] | None = None,
         bot_agent: str | None = None,
         message_cache_size: int = 1000,
+        route_tag: str | None = None,
+        verify_pin: bool = False,
     ) -> None:
         self._base_url = base_url or DEFAULT_BASE_URL
         self._cred_path = Path(cred_path) if cred_path else None
@@ -91,7 +93,9 @@ class WeChatBot:
         self._on_error = on_error
         self._on_verify_code = on_verify_code
 
-        self._api = ILinkApi(bot_agent=bot_agent)
+        # route_tag: deployment tag WeChat may give you (SKRouteTag header and
+        # _cradle_hostname). verify_pin: require the phone PIN when binding.
+        self._api = ILinkApi(bot_agent=bot_agent, route_tag=route_tag, verify_pin=verify_pin)
         # Recent messages by server ID, to fill ID-only quotes. 0 disables.
         self._message_cache = MessageCache(message_cache_size)
         self._credentials: Credentials | None = None

@@ -59,6 +59,18 @@ export interface WeChatBotOptions {
    * Default 1000. Set 0 to disable.
    */
   messageCacheSize?: number
+  /**
+   * Deployment route tag, e.g. "10086". Sent as the `SKRouteTag` header and as
+   * `_cradle_hostname=g<routeTag>` on every iLink API URL. Leave unset unless
+   * WeChat gave you one.
+   */
+  routeTag?: string
+  /**
+   * Ask WeChat to require the PIN shown on the phone when binding (sends
+   * `bot_spam_business_data` with `verify_pin: 1`). Handle the PIN with
+   * `loginCallbacks.onVerifyCode`. Default false.
+   */
+  verifyPin?: boolean
 }
 
 /** Result of a send. */
@@ -190,7 +202,10 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
     // Build the layered architecture
     this.http = new HttpClient({ logger: this.logger })
-    this.api = new ILinkApi(this.http, options.botAgent)
+    this.api = new ILinkApi(this.http, options.botAgent, {
+      routeTag: options.routeTag,
+      verifyPin: options.verifyPin,
+    })
     this.auth = new Authenticator(this.api, this.storage, this.logger)
     this.parser = new MessageParser()
     this.messageCache = new MessageCache(options.messageCacheSize ?? 1000)

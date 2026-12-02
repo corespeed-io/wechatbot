@@ -21,7 +21,7 @@ pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Kept as a macro so `CHANNEL_VERSION` can be built with `concat!`.
 macro_rules! upstream_protocol_version {
     () => {
-        "2.4.6"
+        "3.0.0"
     };
 }
 
@@ -33,7 +33,7 @@ macro_rules! upstream_protocol_version {
 pub const UPSTREAM_PROTOCOL_VERSION: &str = upstream_protocol_version!();
 
 /// `base_info.channel_version`: upstream version first, our own version as a
-/// suffix that the server ignores, e.g. `2.4.6/wechatbot-rust-0.4.0`.
+/// suffix that the server ignores, e.g. `3.0.0/wechatbot-rust-0.5.0`.
 pub const CHANNEL_VERSION: &str = concat!(
     upstream_protocol_version!(),
     "/wechatbot-rust-",
@@ -151,6 +151,29 @@ pub fn sanitize_bot_agent(raw: Option<&str>) -> String {
 mod bot_agent_tests {
 
     #[test]
+    fn route_tag_and_verify_pin() {
+        assert_eq!(cradle_hostname("10086").as_deref(), Some("g10086"));
+        assert_eq!(cradle_hostname("g10086").as_deref(), Some("g10086"));
+        assert_eq!(cradle_hostname(" "), None);
+        let c = ILinkClient::with_bot_agent(None).with_route_tag(Some("10086"));
+        assert_eq!(
+            c.route("https://a/ilink/bot/getupdates".into()),
+            "https://a/ilink/bot/getupdates?_cradle_hostname=g10086"
+        );
+        assert_eq!(
+            c.route("https://a/x?bot_type=3".into()),
+            "https://a/x?bot_type=3&_cradle_hostname=g10086"
+        );
+        let plain = ILinkClient::with_bot_agent(None);
+        assert_eq!(plain.route("https://a/x".into()), "https://a/x");
+        use base64::Engine;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.encode(br#"{"verify_pin":1}"#),
+            VERIFY_PIN_BUSINESS_DATA
+        );
+    }
+
+    #[test]
     fn channel_version_starts_with_upstream_version() {
         assert_eq!(
             CHANNEL_VERSION,
@@ -265,6 +288,24 @@ pub struct GetConfigResponse {
 pub struct ILinkClient {
     http: Client,
     bot_agent: String,
+    route_tag: Option<String>,
+    verify_pin: bool,
+}
+
+/// `{"verify_pin":1}` as UTF-8 then standard base64, for `bot_spam_business_data`.
+pub const VERIFY_PIN_BUSINESS_DATA: &str = "eyJ2ZXJpZnlfcGluIjoxfQ==";
+
+/// `_cradle_hostname` for a route tag: `10086` becomes `g10086`; a value that
+/// already starts with `g` is kept. `None` for an empty tag.
+pub fn cradle_hostname(route_tag: &str) -> Option<String> {
+    let v = route_tag.trim();
+    if v.is_empty() {
+        None
+    } else if v.starts_with('g') {
+        Some(v.to_string())
+    } else {
+        Some(format!("g{v}"))
+    }
 }
 
 impl ILinkClient {
@@ -281,6 +322,49 @@ impl ILinkClient {
                 .build()
                 .unwrap(),
             bot_agent: sanitize_bot_agent(bot_agent),
+            route_tag: None,
+            verify_pin: false,
+        }
+    }
+
+    /// Set the deployment route tag. Every request then carries the
+    /// `SKRouteTag` header and `_cradle_hostname=g<tag>`.
+    pub fn with_route_tag(mut self, route_tag: Option<&str>) -> Self {
+        self.route_tag = route_tag
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        self
+    }
+
+    /// Ask WeChat to require the phone PIN when binding.
+    pub fn with_verify_pin(mut self, verify_pin: bool) -> Self {
+        self.verify_pin = verify_pin;
+        self
+    }
+
+    /// Add `_cradle_hostname` to an API URL when a route tag is set.
+    fn route(&self, url: String) -> String {
+        match self.route_tag.as_deref().and_then(cradle_hostname) {
+            Some(cradle) => {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                format!(
+                    "{url}{sep}_cradle_hostname={}",
+                    urlencoding::encode(&cradle)
+                )
+            }
+            None => url,
+        }
+    }
+
+    /// Common iLink headers, plus `SKRouteTag` when a route tag is set.
+    fn common(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = req
+            .header("iLink-App-Id", ILINK_APP_ID)
+            .header("iLink-App-ClientVersion", build_client_version());
+        match &self.route_tag {
+            Some(tag) => req.header("SKRouteTag", tag),
+            None => req,
         }
     }
 
@@ -298,14 +382,18 @@ impl ILinkClient {
         base_url: &str,
         local_token_list: &[String],
     ) -> Result<QrCodeResponse> {
-        let url = format!("{}/ilink/bot/get_bot_qrcode?bot_type=3", base_url);
+        let url = self.route(format!("{}/ilink/bot/get_bot_qrcode?bot_type=3", base_url));
+        let mut body = json!({ "local_token_list": local_token_list });
+        if self.verify_pin {
+            body["bot_spam_business_data"] = json!(VERIFY_PIN_BUSINESS_DATA);
+        }
+        // JSON POST headers without Authorization, as upstream.
         let resp = self
-            .http
-            .post(&url)
+            .common(self.http.post(&url))
             .header("Content-Type", "application/json")
-            .header("iLink-App-Id", ILINK_APP_ID)
-            .header("iLink-App-ClientVersion", build_client_version())
-            .json(&json!({ "local_token_list": local_token_list }))
+            .header("AuthorizationType", "ilink_bot_token")
+            .header("X-WECHAT-UIN", random_wechat_uin())
+            .json(&body)
             .send()
             .await?;
         Ok(resp.json().await?)
@@ -335,10 +423,7 @@ impl ILinkClient {
             ..Default::default()
         };
         let resp = match self
-            .http
-            .get(&url)
-            .header("iLink-App-Id", ILINK_APP_ID)
-            .header("iLink-App-ClientVersion", build_client_version())
+            .common(self.http.get(self.route(url)))
             .timeout(QR_STATUS_TIMEOUT)
             .send()
             .await
@@ -478,17 +563,14 @@ impl ILinkClient {
         body: &Value,
         timeout_secs: u64,
     ) -> Result<Value> {
-        let url = format!("{}{}", base_url, endpoint);
+        let url = self.route(format!("{}{}", base_url, endpoint));
         let resp = self
-            .http
-            .post(&url)
+            .common(self.http.post(&url))
             .timeout(Duration::from_secs(timeout_secs))
             .header("Content-Type", "application/json")
             .header("AuthorizationType", "ilink_bot_token")
             .header("Authorization", format!("Bearer {}", token))
             .header("X-WECHAT-UIN", random_wechat_uin())
-            .header("iLink-App-Id", ILINK_APP_ID)
-            .header("iLink-App-ClientVersion", build_client_version())
             .json(body)
             .send()
             .await?;

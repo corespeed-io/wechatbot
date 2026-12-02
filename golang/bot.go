@@ -48,6 +48,12 @@ type Options struct {
 	// quoted message; the SDK uses this cache to fill QuotedMessage.Text.
 	// 0 means the default (1000); a negative value disables the cache.
 	MessageCacheSize int
+	// RouteTag is a deployment route tag WeChat may give you, e.g. "10086".
+	// Sent as the SKRouteTag header and _cradle_hostname=g<RouteTag>.
+	RouteTag string
+	// VerifyPin asks WeChat to require the PIN shown on the phone when
+	// binding. Handle the PIN with OnVerifyCode.
+	VerifyPin bool
 }
 
 // Bot is the main WeChat bot client.
@@ -75,6 +81,8 @@ func New(opts ...Options) *Bot {
 	}
 	client := protocol.NewClient()
 	client.BotAgent = protocol.SanitizeBotAgent(o.BotAgent)
+	client.RouteTag = o.RouteTag
+	client.VerifyPin = o.VerifyPin
 	cacheSize := o.MessageCacheSize
 	if cacheSize == 0 {
 		cacheSize = 1000

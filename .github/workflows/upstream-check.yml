@@ -1,0 +1,42 @@
+name: upstream-check
+
+# Weekly: open an issue when @tencent-weixin/openclaw-weixin publishes a
+# version newer than the one recorded in docs/protocol.md.
+on:
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare npm versions with docs/protocol.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest=$(npm view @tencent-weixin/openclaw-weixin dist-tags.latest)
+          beta=$(npm view @tencent-weixin/openclaw-weixin dist-tags.beta || true)
+          for v in "$latest" "$beta"; do
+            [ -n "$v" ] || continue
+            if grep -qF "$v" docs/protocol.md; then
+              echo "$v is already recorded"
+              continue
+            fi
+            title="Sync with openclaw-weixin $v"
+            if gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number' | grep -q .; then
+              echo "Issue already open for $v"
+              continue
+            fi
+            gh issue create --title "$title" --body "$(printf '%s\n' \
+              "openclaw-weixin published \`$v\` on npm (latest: \`$latest\`, beta: \`${beta:-none}\`)." \
+              "" \
+              "Run \`scripts/upstream-diff.sh\` to see the protocol changes since the commit in \`docs/protocol.md\`." \
+              "Port wire changes to all four SDKs, update \`UPSTREAM_PROTOCOL_VERSION\` and the sync table in \`docs/protocol.md\`.")"
+          done
