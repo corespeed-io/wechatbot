@@ -65,6 +65,10 @@ const MEDIA_CONTENT_TYPE: Record<MediaType, MessageContentType> = {
 // ═══════════════════════════════════════════════════════════════════════
 
 export interface WeChatBotOptions {
+  /** Cancels this instance's API requests and polling lifecycle when aborted. */
+  signal?: AbortSignal
+  /** Automatically start QR login after session expiry. Defaults to true. */
+  autoRelogin?: boolean
   /**
    * Base URL for the iLink API (default: https://ilinkai.weixin.qq.com).
    * When set, the QR login also uses it, so a proxy hub can serve the login.
@@ -242,6 +246,8 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
   private credentials?: Credentials
   private messageHandlers: Array<(msg: IncomingMessage) => void | Promise<void>> = []
   private runPromise: Promise<void> | null = null
+  private readonly signal?: AbortSignal
+  private readonly autoRelogin: boolean
   private readonly loginCallbacks?: QrLoginCallbacks
 
   constructor(options: WeChatBotOptions = {}) {
@@ -253,10 +259,12 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
     this.loginCallbacks = options.loginCallbacks
     this.logger = options.logger ?? createLogger({ level: options.logLevel ?? 'info' })
     this.storage = resolveStorage(options)
+    this.signal = options.signal
+    this.autoRelogin = options.autoRelogin ?? true
 
     // Build the layered architecture
     this.fetchFn = resolveClientFetch(options, this.logger)
-    this.http = new HttpClient({ logger: this.logger, fetch: this.fetchFn })
+    this.http = new HttpClient({ logger: this.logger, fetch: this.fetchFn, signal: options.signal })
     this.api = new ILinkApi(this.http, options.botAgent, {
       routeTag: options.routeTag,
       verifyPin: options.verifyPin,
@@ -266,7 +274,7 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
     this.messageCache = new MessageCache(options.messageCacheSize ?? 1000)
     this.middleware = new MiddlewareEngine()
     this.contextStore = new ContextStore(this.storage, this.logger)
-    this.poller = new MessagePoller(this.api, this.storage, this.logger)
+    this.poller = new MessagePoller(this.api, this.storage, this.logger, options.signal)
     this.sender = new MessageSender(this.api, this.contextStore, this.logger)
     this.typing = new TypingService(this.api, this.contextStore, this.logger)
     this.uploader = new MediaUploader(this.api, undefined, this.logger, this.fetchFn)
@@ -516,6 +524,7 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
    */
   async start(): Promise<void> {
     if (this.runPromise) return this.runPromise
+    this.signal?.throwIfAborted()
 
     const creds = this.requireCredentials()
 
@@ -733,11 +742,17 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
       }
 
       // Persist context tokens after batch
-      this.contextStore.flush().catch(() => {})
+      await this.contextStore.flush()
     })
 
     // Handle session expiry → re-login
     this.poller.on('session:expired', async () => {
+      if (!this.autoRelogin) {
+        this.poller.stop()
+        this.emit('session:expired')
+        return
+      }
+
       this.logger.warn('Session expired — initiating re-login')
       this.emit('session:expired')
 
@@ -756,6 +771,8 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
       }
     })
 
+    this.poller.on('success', () => this.emit('poll:success'))
+
     // Forward poller errors
     this.poller.on('error', (error) => {
       this.emit('error', error)
@@ -769,8 +786,8 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
     for (const result of results) {
       if (result.status === 'rejected') {
-        this.logger.error(`Handler error: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`)
-        this.emit('error', result.reason)
+        // The poller reports the failure and keeps the last committed cursor.
+        throw result.reason
       }
     }
   }

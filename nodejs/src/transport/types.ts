@@ -5,7 +5,9 @@ export interface HttpRequestOptions {
   body?: unknown
   timeoutMs?: number
   signal?: AbortSignal
-  /** Override the client's retry count for this request (0 = no retry). */
+  /** Retry transient transport and timeout failures. Defaults to false. */
+  retry?: boolean
+  /** Override the client's retry count when `retry` is true. */
   maxRetries?: number
 }
 
