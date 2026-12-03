@@ -83,8 +83,28 @@ class VideoContent:
 @dataclass
 class QuotedMessage:
     title: str | None = None
+    #: Quoted text. For a partial quote, only the quoted part when resolvable.
     text: str | None = None
     type: ContentType | None = None
+    #: Server ID of the quoted message. Newer WeChat clients send only this
+    #: ID; the SDK then fills ``text`` from its message cache when it has seen
+    #: the message (see ``message_cache_size``).
+    message_id: str | None = None
+    #: True when the quoted message was sent by this bot (known from the cache).
+    from_bot: bool | None = None
+    #: ``ref_msg.partial_text`` when the user quoted only part of the message.
+    partial_text: dict[str, Any] | None = None
+
+
+@dataclass
+class SendResult:
+    """Result of a send."""
+
+    #: Server-assigned message ID as a string (uint64). For long text split
+    #: into chunks, the ID of the last chunk. None when the server sent none.
+    message_id: str | None = None
+    #: ID of the separate caption message, when a caption was sent.
+    caption_message_id: str | None = None
 
 
 @dataclass
@@ -126,3 +146,5 @@ class IncomingMessage:
     quoted_message: QuotedMessage | None = None
     raw: dict[str, Any] = field(default_factory=dict)
     _context_token: str = ""
+    #: Server message ID (uint64 as a string). A later quote refers to this ID.
+    message_id: str | None = None

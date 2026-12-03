@@ -68,8 +68,16 @@ bot := wechatbot.New(wechatbot.Options{
     OnScanned: func() { ... },              // scan detected
     OnExpired: func() { ... },              // QR expired
     OnError:   func(err error) { ... },     // error callback
+    OnVerifyCode: func(isRetry bool) (string, error) { ... }, // phone PIN
+    BotAgent:         "MyApp/1.0",          // sent as base_info.bot_agent
+    MessageCacheSize: 0,                    // 0 = 1000 messages; negative disables
+    RouteTag:         "",                   // only if WeChat gave you one
+    VerifyPin:        false,                // ask WeChat to require the phone PIN
 })
 ```
+
+Without `OnVerifyCode`, the SDK reads the PIN from stdin, and returns an error
+when stdin is not a terminal.
 
 ### Authentication
 
@@ -99,8 +107,11 @@ bot.OnMessage(func(msg *wechatbot.IncomingMessage) {
     for _, file := range msg.Files {
         fmt.Printf("File: %s (%d bytes)\n", file.FileName, file.Size)
     }
-    if msg.QuotedMessage != nil {
-        fmt.Printf("Quoted: %s\n", msg.QuotedMessage.Title)
+    if q := msg.QuotedMessage; q != nil {
+        // Newer WeChat clients often send only the quoted message's ID. The bot
+        // fills q.Text from its in-memory cache of recent messages when it can.
+        fmt.Printf("Quoted %s: %s\n", q.MessageID, q.Text)
+        // q.FromBot (*bool), q.PartialText (part of the message was quoted)
     }
 })
 ```
@@ -117,7 +128,24 @@ err := bot.Send(ctx, userID, "Proactive message")
 // Typing indicator
 err := bot.SendTyping(ctx, userID)
 err := bot.StopTyping(ctx, userID)
+
+// Get the server message ID back (a later quote of this message refers to it)
+res, err := bot.ReplyWithResult(ctx, msg, wechatbot.SendContent{Text: "Hi"})
+res, err = bot.SendWithResult(ctx, userID, wechatbot.SendImage(pngBytes))
+fmt.Println(res.MessageID, res.CaptionMessageID)
 ```
+
+A caption is sent as its own text message before the media, because WeChat
+rejects text and media in one message.
+
+WeChat lets a bot message a user only within 24 hours of the user's last
+message, and only a few times before the user writes again. A rejected send
+returns a `*protocol.APIError` whose `IsSendRejected()` is true (`ret=-2`).
+
+WeChat renders bot text as Markdown, so `file_name.txt` can show as
+`filename.txt`. `wechatbot.ProtectUnderscores(text)` replaces `_` outside code
+spans with the full-width `＿` (U+FF3F). Copied text then contains `＿`, so the
+SDK does not apply it automatically.
 
 ### Media Operations
 
@@ -164,6 +192,7 @@ bot.Stop()
 
 ```go
 type IncomingMessage struct {
+    MessageID     string          // server ID (uint64 as a string)
     UserID        string
     Text          string
     Type          ContentType     // "text", "image", "voice", "file", "video"

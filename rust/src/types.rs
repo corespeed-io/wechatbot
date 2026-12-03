@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
+
 use std::time::SystemTime;
+
+pub use crate::quote::{resolve_partial_quote, PartialText};
 
 /// Message sender type.
 /// Uses serde_repr for integer (de)serialization: JSON `1` ↔ `MessageType::User`.
@@ -21,14 +24,40 @@ pub enum MessageState {
 }
 
 /// Content type of a message item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
+///
+/// Unknown values decode as [`MessageItemType::Unknown`] instead of failing,
+/// so one new item type cannot break a whole `getupdates` batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr)]
 #[repr(i32)]
+#[non_exhaustive]
 pub enum MessageItemType {
+    /// Empty placeholder, e.g. the `message_item` of an ID-only quote.
+    None = 0,
     Text = 1,
     Image = 2,
     Voice = 3,
     File = 4,
     Video = 5,
+    ToolCallStart = 11,
+    ToolCallResult = 12,
+    /// A value this SDK version does not know.
+    Unknown = -1,
+}
+
+impl<'de> Deserialize<'de> for MessageItemType {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(match i64::deserialize(d)? {
+            0 => Self::None,
+            1 => Self::Text,
+            2 => Self::Image,
+            3 => Self::Voice,
+            4 => Self::File,
+            5 => Self::Video,
+            11 => Self::ToolCallStart,
+            12 => Self::ToolCallResult,
+            _ => Self::Unknown,
+        })
+    }
 }
 
 /// Media type for upload requests.
@@ -124,6 +153,17 @@ pub struct RefMessage {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_item: Option<Box<WireMessageItem>>,
+    /// Server ID of the quoted message. Newer clients send this instead of
+    /// the quoted content.
+    #[serde(
+        default,
+        deserialize_with = "crate::quote::de_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub svr_id: Option<String>,
+    /// Present when the user quoted only part of the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_text: Option<PartialText>,
 }
 
 /// A single content item in a message.
@@ -131,6 +171,14 @@ pub struct RefMessage {
 pub struct WireMessageItem {
     #[serde(rename = "type")]
     pub item_type: MessageItemType,
+    /// Item ID (uint64 or string such as `v1:...`). In a quote's
+    /// `message_item`, the quoted message's ID.
+    #[serde(
+        default,
+        deserialize_with = "crate::quote::de_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub msg_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_item: Option<TextItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -148,6 +196,13 @@ pub struct WireMessageItem {
 /// Raw wire message from the iLink API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireMessage {
+    /// Server message ID (uint64, kept exact as a string).
+    #[serde(
+        default,
+        deserialize_with = "crate::quote::de_opt_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub message_id: Option<String>,
     pub from_user_id: String,
     pub to_user_id: String,
     pub client_id: String,
@@ -161,6 +216,8 @@ pub struct WireMessage {
 /// Parsed incoming message — user-friendly.
 #[derive(Debug, Clone)]
 pub struct IncomingMessage {
+    /// Server message ID (uint64 as a string). A later quote refers to it.
+    pub message_id: Option<String>,
     pub user_id: String,
     pub text: String,
     pub content_type: ContentType,
@@ -201,6 +258,7 @@ impl IncomingMessage {
         }
 
         let mut msg = IncomingMessage {
+            message_id: wire.message_id.clone(),
             user_id: wire.from_user_id.clone(),
             text: extract_text(&wire.item_list),
             content_type: detect_type(&wire.item_list),
@@ -250,13 +308,22 @@ impl IncomingMessage {
                 });
             }
             if let Some(ref refm) = item.ref_msg {
+                let inner = refm.message_item.as_deref();
                 msg.quoted = Some(QuotedMessage {
                     title: refm.title.clone(),
-                    text: refm
-                        .message_item
-                        .as_ref()
+                    text: inner
                         .and_then(|i| i.text_item.as_ref())
                         .map(|t| t.text.clone()),
+                    message_id: refm
+                        .svr_id
+                        .clone()
+                        .or_else(|| inner.and_then(|i| i.msg_id.clone())),
+                    // type 0 is an empty placeholder item (ID-only quote).
+                    content_type: inner
+                        .filter(|i| i.item_type != MessageItemType::None)
+                        .map(|i| detect_type(std::slice::from_ref(i))),
+                    from_bot: None,
+                    partial_text: refm.partial_text.clone(),
                 });
             }
         }
@@ -301,6 +368,7 @@ fn extract_text(items: &[WireMessageItem]) -> String {
                     .unwrap_or_else(|| "[file]".to_string()),
             ),
             MessageItemType::Video => Some("[video]".to_string()),
+            _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -314,6 +382,19 @@ pub enum ContentType {
     Voice,
     File,
     Video,
+}
+
+impl ContentType {
+    /// Lower-case name: "text", "image", "voice", "file" or "video".
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ContentType::Text => "text",
+            ContentType::Image => "image",
+            ContentType::Voice => "voice",
+            ContentType::File => "file",
+            ContentType::Video => "video",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -349,10 +430,30 @@ pub struct VideoContent {
     pub duration_ms: Option<i32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct QuotedMessage {
     pub title: Option<String>,
+    /// Quoted text. For a partial quote, only the quoted part when resolvable.
     pub text: Option<String>,
+    /// Server ID of the quoted message. Newer WeChat clients send only this
+    /// ID; the bot then fills `text` from its message cache when it has seen
+    /// the message (see [`BotOptions::message_cache_size`](crate::BotOptions)).
+    pub message_id: Option<String>,
+    pub content_type: Option<ContentType>,
+    /// Whether this bot sent the quoted message (known from the cache).
+    pub from_bot: Option<bool>,
+    /// Present when the user quoted only part of the message.
+    pub partial_text: Option<PartialText>,
+}
+
+/// Result of a send.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SendResult {
+    /// Server-assigned message ID (uint64 as a string). For long text split
+    /// into chunks, the ID of the last chunk. `None` when the server sent none.
+    pub message_id: Option<String>,
+    /// ID of the separate caption message, when a caption was sent.
+    pub caption_message_id: Option<String>,
 }
 
 /// Result of downloading media from a message.
@@ -416,6 +517,7 @@ mod tests {
     #[test]
     fn wire_message_json_round_trip() {
         let wire = WireMessage {
+            message_id: None,
             from_user_id: "user1".to_string(),
             to_user_id: "bot1".to_string(),
             client_id: "c1".to_string(),
@@ -424,6 +526,7 @@ mod tests {
             message_state: MessageState::Finish,
             context_token: "ctx".to_string(),
             item_list: vec![WireMessageItem {
+                msg_id: None,
                 item_type: MessageItemType::Text,
                 text_item: Some(TextItem {
                     text: "hello".to_string(),
@@ -499,6 +602,7 @@ mod tests {
     #[test]
     fn wire_message_with_image() {
         let wire = WireMessage {
+            message_id: None,
             from_user_id: "user1".to_string(),
             to_user_id: "bot1".to_string(),
             client_id: "c1".to_string(),
@@ -507,6 +611,7 @@ mod tests {
             message_state: MessageState::Finish,
             context_token: "ctx".to_string(),
             item_list: vec![WireMessageItem {
+                msg_id: None,
                 item_type: MessageItemType::Image,
                 text_item: None,
                 image_item: Some(ImageItem {
@@ -540,6 +645,7 @@ mod tests {
     #[test]
     fn detect_type_text() {
         let items = vec![WireMessageItem {
+            msg_id: None,
             item_type: MessageItemType::Text,
             text_item: Some(TextItem {
                 text: "hi".to_string(),
@@ -556,6 +662,7 @@ mod tests {
     #[test]
     fn detect_type_image() {
         let items = vec![WireMessageItem {
+            msg_id: None,
             item_type: MessageItemType::Image,
             text_item: None,
             image_item: Some(ImageItem {
@@ -583,6 +690,7 @@ mod tests {
     #[test]
     fn extract_text_single() {
         let items = vec![WireMessageItem {
+            msg_id: None,
             item_type: MessageItemType::Text,
             text_item: Some(TextItem {
                 text: "hello world".to_string(),
@@ -600,6 +708,7 @@ mod tests {
     fn extract_text_multi() {
         let items = vec![
             WireMessageItem {
+                msg_id: None,
                 item_type: MessageItemType::Text,
                 text_item: Some(TextItem {
                     text: "line1".to_string(),
@@ -611,6 +720,7 @@ mod tests {
                 ref_msg: None,
             },
             WireMessageItem {
+                msg_id: None,
                 item_type: MessageItemType::Text,
                 text_item: Some(TextItem {
                     text: "line2".to_string(),
@@ -628,6 +738,7 @@ mod tests {
     #[test]
     fn extract_text_image_url() {
         let items = vec![WireMessageItem {
+            msg_id: None,
             item_type: MessageItemType::Image,
             text_item: None,
             image_item: Some(ImageItem {
@@ -650,6 +761,7 @@ mod tests {
     #[test]
     fn extract_text_image_placeholder() {
         let items = vec![WireMessageItem {
+            msg_id: None,
             item_type: MessageItemType::Image,
             text_item: None,
             image_item: Some(ImageItem {
@@ -672,6 +784,7 @@ mod tests {
     #[test]
     fn extract_text_voice_with_text() {
         let items = vec![WireMessageItem {
+            msg_id: None,
             item_type: MessageItemType::Voice,
             text_item: None,
             image_item: None,
@@ -691,6 +804,7 @@ mod tests {
     #[test]
     fn extract_text_file_name() {
         let items = vec![WireMessageItem {
+            msg_id: None,
             item_type: MessageItemType::File,
             text_item: None,
             image_item: None,
@@ -710,6 +824,7 @@ mod tests {
     #[test]
     fn extract_text_video() {
         let items = vec![WireMessageItem {
+            msg_id: None,
             item_type: MessageItemType::Video,
             text_item: None,
             image_item: None,
@@ -729,6 +844,7 @@ mod tests {
     #[test]
     fn from_wire_user_text() {
         let wire = WireMessage {
+            message_id: None,
             from_user_id: "user123".to_string(),
             to_user_id: "bot456".to_string(),
             client_id: "c1".to_string(),
@@ -737,6 +853,7 @@ mod tests {
             message_state: MessageState::Finish,
             context_token: "ctx-abc".to_string(),
             item_list: vec![WireMessageItem {
+                msg_id: None,
                 item_type: MessageItemType::Text,
                 text_item: Some(TextItem {
                     text: "hello".to_string(),
@@ -758,6 +875,7 @@ mod tests {
     #[test]
     fn from_wire_skips_bot() {
         let wire = WireMessage {
+            message_id: None,
             from_user_id: "bot456".to_string(),
             to_user_id: "user123".to_string(),
             client_id: "c1".to_string(),
@@ -766,6 +884,7 @@ mod tests {
             message_state: MessageState::Finish,
             context_token: "ctx".to_string(),
             item_list: vec![WireMessageItem {
+                msg_id: None,
                 item_type: MessageItemType::Text,
                 text_item: Some(TextItem {
                     text: "reply".to_string(),
@@ -783,6 +902,7 @@ mod tests {
     #[test]
     fn from_wire_with_image() {
         let wire = WireMessage {
+            message_id: None,
             from_user_id: "user123".to_string(),
             to_user_id: "bot456".to_string(),
             client_id: "c1".to_string(),
@@ -791,6 +911,7 @@ mod tests {
             message_state: MessageState::Finish,
             context_token: "ctx".to_string(),
             item_list: vec![WireMessageItem {
+                msg_id: None,
                 item_type: MessageItemType::Image,
                 text_item: None,
                 image_item: Some(ImageItem {
@@ -818,6 +939,7 @@ mod tests {
     #[test]
     fn from_wire_with_quoted() {
         let wire = WireMessage {
+            message_id: None,
             from_user_id: "user123".to_string(),
             to_user_id: "bot456".to_string(),
             client_id: "c1".to_string(),
@@ -826,6 +948,7 @@ mod tests {
             message_state: MessageState::Finish,
             context_token: "ctx".to_string(),
             item_list: vec![WireMessageItem {
+                msg_id: None,
                 item_type: MessageItemType::Text,
                 text_item: Some(TextItem {
                     text: "replying".to_string(),
@@ -835,8 +958,11 @@ mod tests {
                 file_item: None,
                 video_item: None,
                 ref_msg: Some(RefMessage {
+                    svr_id: None,
+                    partial_text: None,
                     title: Some("Original".to_string()),
                     message_item: Some(Box::new(WireMessageItem {
+                        msg_id: None,
                         item_type: MessageItemType::Text,
                         text_item: Some(TextItem {
                             text: "original text".to_string(),

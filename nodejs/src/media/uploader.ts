@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { MediaError } from '../core/errors.js'
 import type { Logger } from '../logger/types.js'
+import { resolveFetch, type FetchFunction } from '../transport/fetch.js'
 import type { ILinkApi } from '../protocol/api.js'
 import { CDN_BASE_URL, type CDNMedia, type MediaType } from '../protocol/types.js'
 import {
@@ -39,13 +40,16 @@ export interface UploadOptions {
  */
 export class MediaUploader {
   private readonly logger: Logger
+  private readonly fetch: FetchFunction
 
   constructor(
     private readonly api: ILinkApi,
     private readonly cdnBaseUrl: string = CDN_BASE_URL,
     logger: Logger,
+    fetchFn?: FetchFunction,
   ) {
     this.logger = logger.child('upload')
+    this.fetch = resolveFetch(fetchFn)
   }
 
   async upload(
@@ -96,7 +100,7 @@ export class MediaUploader {
 
     for (let attempt = 1; attempt <= UPLOAD_MAX_RETRIES; attempt++) {
       try {
-        const response = await fetch(uploadUrl, {
+        const response = await this.fetch(uploadUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
           body: new Uint8Array(ciphertext),

@@ -51,11 +51,39 @@ const bot = new WeChatBot({
   storageDir: '~/.wechatbot',
   logLevel: 'info',           // 'debug' | 'info' | 'warn' | 'error' | 'silent'
   loginCallbacks: {
-    onQrUrl: (url) => renderQrCode(url),
+    onQrUrl: (url) => renderQrCode(url),   // without it, the QR URL is logged at warn level
     onScanned: () => console.log('Scanned!'),
+    onVerifyCode: (isRetry) => askUser(), // digits WeChat shows on the phone
   },
+  botAgent: 'MyApp/1.0',      // sent as base_info.bot_agent
+  messageCacheSize: 1000,     // recent messages kept to fill quoted text; 0 disables
+  routeTag: undefined,        // deployment route tag, only if WeChat gave you one
+  verifyPin: false,           // ask WeChat to require the phone PIN when binding
 })
 ```
+
+`loginCallbacks` set here apply to every login, including the automatic
+re-login after a session expires. `bot.login({ callbacks })` overrides them
+field by field. Without `onVerifyCode`, the SDK reads the PIN from stdin, and
+fails with an `AuthError` when stdin is not a terminal.
+
+### Proxy
+
+Node's built-in `fetch` ignores `HTTPS_PROXY`. To send requests through a proxy:
+
+```ts
+// Node 22.21+ / 24.5+: built-in proxy support (process-wide)
+new WeChatBot({ proxy: 'http://127.0.0.1:7890' })
+new WeChatBot({ proxy: true }) // read HTTPS_PROXY / HTTP_PROXY / NO_PROXY
+
+// Any Node version: pass your own fetch, e.g. undici with a ProxyAgent
+import { fetch as undiciFetch, ProxyAgent } from 'undici'
+const dispatcher = new ProxyAgent('http://127.0.0.1:7890')
+new WeChatBot({ fetch: (url, init) => undiciFetch(url, { ...init, dispatcher }) })
+```
+
+You can also start Node with `NODE_USE_ENV_PROXY=1` and `HTTPS_PROXY` set. The
+custom `fetch` covers the iLink API, the CDN, and `{ url }` downloads.
 
 ## API Reference
 
@@ -103,6 +131,62 @@ await bot.reply(msg, { url: 'https://example.com/photo.jpg' })
 
 // Send to a user by ID (same content options)
 await bot.send(userId, { image: buffer, caption: 'Hi!' })
+```
+
+A caption is sent as its own text message before the media. WeChat rejects
+text and media in one message.
+
+`reply`, `send` and `sendRaw` return a `SendResult`:
+
+```typescript
+const { messageId, captionMessageId } = await bot.reply(msg, 'Hello!')
+// messageId: server ID (uint64 as a string). A later quote of this reply refers to it.
+```
+
+WeChat lets a bot message a user only within 24 hours of the user's last
+message, and only a few times before the user writes again. A rejected send
+throws an `ApiError` with `isSendRejected === true` (`ret=-2`):
+
+```typescript
+try {
+  await bot.send(userId, 'Reminder')
+} catch (err) {
+  if (err instanceof ApiError && err.isSendRejected) {
+    // wait until the user messages the bot again
+  }
+}
+```
+
+### Quoted messages
+
+Newer WeChat clients often send only the **ID** of a quoted message, not its
+text. The SDK keeps the last `messageCacheSize` received and sent messages in
+memory and fills `quotedMessage.text` when it has seen the quoted message.
+
+```typescript
+bot.onMessage((msg) => {
+  const q = msg.quotedMessage
+  if (q) {
+    q.messageId    // server ID of the quoted message
+    q.text         // filled from the cache when known; for a partial quote, the quoted part
+    q.fromBot      // true when the user quoted one of the bot's messages
+    q.partialText  // present when only part of the message was quoted
+  }
+})
+```
+
+The cache is in memory only; a restart clears it.
+
+### Underscores in text
+
+WeChat renders bot text as Markdown, so `file_name.txt` can show as
+`filename.txt`. `protectUnderscores(text)` replaces `_` outside code spans with
+the full-width `＿` (U+FF3F), which WeChat displays as is. Text a user copies
+then contains `＿`, so the SDK does not do this automatically.
+
+```typescript
+import { protectUnderscores } from '@wechatbot/wechatbot'
+await bot.reply(msg, protectUnderscores('Saved EPS_manuscript_CN.pdf'))
 ```
 
 ### Typing
@@ -153,6 +237,7 @@ bot.on('close', () => { })
 
 ```typescript
 interface IncomingMessage {
+  messageId?: string        // server ID (uint64 as a string)
   userId: string
   text: string
   type: 'text' | 'image' | 'voice' | 'file' | 'video'
@@ -163,6 +248,15 @@ interface IncomingMessage {
   videos: VideoContent[]
   quotedMessage?: QuotedMessage
   raw: WireMessage
+}
+
+interface QuotedMessage {
+  messageId?: string
+  title?: string
+  text?: string
+  type?: 'text' | 'image' | 'voice' | 'file' | 'video'
+  fromBot?: boolean
+  partialText?: PartialText
 }
 ```
 

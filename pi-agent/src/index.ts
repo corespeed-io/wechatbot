@@ -17,7 +17,7 @@
  * Uses qrcode-terminal for QR display.
  */
 
-import type { ExtensionAPI } from '@mariozechner/pi-coding-agent'
+import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import {
   WeChatBot,
   stripMarkdown,
@@ -39,14 +39,18 @@ export default function wechatBridge(pi: ExtensionAPI) {
   let bot: WeChatBot | null = null
   let connected = false
   let activeUserId: string | null = null
-  let pendingReply: IncomingMessage | null = null
+  // WeChat messages sent to pi that still wait for an answer, oldest first.
+  // While pi is busy, new messages queue as follow-ups (issue #81), and one
+  // agent run then answers several of them.
+  let pendingReplies: IncomingMessage[] = []
+  let agentBusy = false
   let assistantText = ''
   let isStreaming = false
 
   // ── Inject system prompt so agent knows about WeChat bridge ────────
 
   pi.on('before_agent_start', async (event) => {
-    if (!connected || !bot || !pendingReply) return
+    if (!connected || !bot || pendingReplies.length === 0) return
 
     return {
       systemPrompt: event.systemPrompt + `\n
@@ -66,51 +70,28 @@ Key behaviors:
 
   // ── Capture pi response → send back to WeChat ────────────────────
 
-  pi.on('agent_end', async (event, ctx) => {
-    if (!bot || !connected || !pendingReply) return
+  pi.on('agent_start', async () => {
+    agentBusy = true
+  })
 
-    const reply = pendingReply
-    pendingReply = null
+  pi.on('agent_end', async (event, ctx) => {
+    agentBusy = false
+    if (!bot || !connected || pendingReplies.length === 0) return
+
+    const replies = pendingReplies
+    pendingReplies = []
     isStreaming = false
 
-    const messages = event.messages ?? []
-    let finalText = ''
-    for (const msg of messages) {
-      if (msg.role === 'assistant') {
-        for (const block of msg.content) {
-          if (block.type === 'text') finalText += block.text
-        }
-      }
-    }
-    if (!finalText.trim()) finalText = assistantText || '[No response]'
-
-    // Strip markdown for WeChat (WeChat doesn't render markdown)
-    const cleanText = stripMarkdown(finalText)
+    // One answer per user message in this run. Follow-ups queued while pi
+    // was busy are answered in the same run, after the first message.
+    const answers = splitAnswers(event.messages ?? [])
+    if (answers.length === 0) answers.push(assistantText)
+    const pairs = pairAnswers(replies, answers)
 
     try {
-      await bot.stopTyping(reply.userId)
-
-      // Check if pi generated any media files we should send
-      const mediaFiles = extractMediaPaths(finalText)
-      if (mediaFiles.length > 0) {
-        // Send text first (without file paths), then media
-        const textWithoutPaths = removeMediaPaths(cleanText, mediaFiles)
-        if (textWithoutPaths.trim()) {
-          await bot.reply(reply, textWithoutPaths)
-        }
-        for (const filePath of mediaFiles) {
-          try {
-            const data = await readFile(filePath)
-            const fileName = basename(filePath)
-            await bot.reply(reply, { file: data, fileName })
-          } catch {
-            await bot.reply(reply, `[Failed to send file: ${basename(filePath)}]`)
-          }
-        }
-      } else {
-        await bot.reply(reply, cleanText)
+      for (const [reply, text] of pairs) {
+        await sendAnswer(bot, reply, text)
       }
-
       ctx.ui.setStatus('wechat', `✓ Replied to WeChat`)
     } catch (e) {
       ctx.ui.setStatus('wechat', `✗ Reply failed: ${e instanceof Error ? e.message : e}`)
@@ -152,12 +133,13 @@ Key behaviors:
       case 'clear':
       case 'reset': {
         try { await bot.stopTyping(msg.userId) } catch {}
-        // Drop any in-flight reply so the aborted turn isn't sent back to WeChat.
-        pendingReply = null
+        // Drop queued replies so the old conversation is not sent back to WeChat.
+        pendingReplies = []
         isStreaming = false
         assistantText = ''
         await bot.reply(msg, '✓ 已开启新对话')
         // Dispatch an internal extension command that has access to ctx.newSession().
+        // Pi runs extension commands at once, even while the agent is busy.
         // The bridge auto-reconnects once the new session starts.
         pendingReconnect = true
         pi.sendUserMessage('/wechat-new', { expandPromptTemplates: true })
@@ -179,7 +161,42 @@ Key behaviors:
     }
   }
 
-  // ── Connect logic (shared by /wechat and the post-"/new" auto-reconnect) ──
+  // ── /wechat and /weixin commands ──────────────────────────────────
+
+  const startWechat = async (args: string | undefined, ctx: any) => {
+    if (connected && bot) {
+      const action = await ctx.ui.select('WeChat is connected', [
+        'Reconnect', 'Disconnect', 'Status', 'Cancel',
+      ])
+      if (action === 'Reconnect') {
+        ctx.ui.setStatus('wechat', '🔄 Reconnecting…')
+        bot.stop()
+        connected = false
+        activeUserId = null
+        pendingReplies = []
+        bot = null
+        // Fall through to login flow below
+      } else if (action === 'Disconnect') {
+        bot.stop(); connected = false
+        activeUserId = null
+        pendingReplies = []
+        ctx.ui.setStatus('wechat', undefined)
+        ctx.ui.notify('WeChat disconnected', 'info')
+        bot = null
+        return
+      } else if (action === 'Status') {
+        const creds = bot.getCredentials()
+        ctx.ui.notify(`Account: ${creds?.accountId}\nUser: ${creds?.userId}`, 'info')
+        return
+      } else {
+        return
+      }
+    }
+
+    await connectWechat(ctx)
+  }
+
+  // ── Connect logic (shared by /wechat and the auto-reconnect after "/new") ──
 
   const connectWechat = async (ctx: any) => {
     pendingReconnect = false
@@ -223,21 +240,28 @@ Key behaviors:
         if (await handleWechatCommand(msg, bot!)) return
 
         activeUserId = msg.userId
-        pendingReply = msg
         isStreaming = true
-        assistantText = ''
 
         try { await bot!.sendTyping(msg.userId) } catch {}
 
         // Build pi message content based on message type
         const piContent = await buildPiContent(msg, bot!)
 
-        if (typeof piContent === 'string') {
-          ctx.ui.setStatus('wechat', `📱 ${piContent.slice(0, 60)}`)
-          pi.sendUserMessage(piContent)
+        const preview =
+          typeof piContent === 'string'
+            ? piContent
+            : ((piContent.find((b) => b.type === 'text') as { text?: string } | undefined)?.text ?? '[media]')
+        ctx.ui.setStatus('wechat', `📱 ${preview.slice(0, 60)}`)
+
+        // pi rejects a second message while it is busy unless it says how to
+        // queue it ("Agent is already processing", issue #81). Queue it as a
+        // follow-up: pi answers it after the current one.
+        const busy = agentBusy || pendingReplies.length > 0 || ctx.isIdle?.() === false
+        pendingReplies.push(msg)
+        if (busy) {
+          pi.sendUserMessage(piContent, { deliverAs: 'followUp' })
         } else {
-          const preview = piContent.find(b => b.type === 'text')
-          ctx.ui.setStatus('wechat', `📱 ${(preview as any)?.text?.slice(0, 60) ?? '[media]'}`)
+          assistantText = ''
           pi.sendUserMessage(piContent)
         }
       })
@@ -263,41 +287,6 @@ Key behaviors:
       bot = null
       connected = false
     }
-  }
-
-  // ── /wechat and /weixin commands ──────────────────────────────────
-
-  const startWechat = async (args: string | undefined, ctx: any) => {
-    if (connected && bot) {
-      const action = await ctx.ui.select('WeChat is connected', [
-        'Reconnect', 'Disconnect', 'Status', 'Cancel',
-      ])
-      if (action === 'Reconnect') {
-        ctx.ui.setStatus('wechat', '🔄 Reconnecting…')
-        bot.stop()
-        connected = false
-        activeUserId = null
-        pendingReply = null
-        bot = null
-        // Fall through to login flow below
-      } else if (action === 'Disconnect') {
-        bot.stop(); connected = false
-        activeUserId = null
-        pendingReply = null
-        ctx.ui.setStatus('wechat', undefined)
-        ctx.ui.notify('WeChat disconnected', 'info')
-        bot = null
-        return
-      } else if (action === 'Status') {
-        const creds = bot.getCredentials()
-        ctx.ui.notify(`Account: ${creds?.accountId}\nUser: ${creds?.userId}`, 'info')
-        return
-      } else {
-        return
-      }
-    }
-
-    await connectWechat(ctx)
   }
 
   pi.registerCommand('wechat', {
@@ -403,6 +392,70 @@ async function buildPiContent(msg: IncomingMessage, bot: WeChatBot): Promise<PiC
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────
+
+type RunMessage = { role?: string; content?: unknown }
+
+/** Text of each assistant answer in a run, one entry per user message. */
+function splitAnswers(messages: readonly RunMessage[]): string[] {
+  const answers: string[] = []
+  let current: string | null = null
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      if (current !== null) answers.push(current)
+      current = ''
+    } else if (msg.role === 'assistant' && Array.isArray(msg.content)) {
+      for (const block of msg.content as Array<{ type?: string; text?: string }>) {
+        if (block.type === 'text' && block.text) current = (current ?? '') + block.text
+      }
+    }
+  }
+  if (current !== null) answers.push(current)
+  return answers
+}
+
+/**
+ * Match answers to WeChat messages in order. Extra answers at the start (for
+ * example from a message typed in the terminal) join the first WeChat
+ * message's answer. When there are fewer answers than messages, the oldest
+ * messages share the first answer's slot and get no separate reply.
+ */
+function pairAnswers(
+  replies: IncomingMessage[],
+  answers: string[],
+): Array<[IncomingMessage, string]> {
+  const extra = answers.length - replies.length
+  if (extra >= 0) {
+    return replies.map((reply, i) => [
+      reply,
+      i === 0 ? answers.slice(0, extra + 1).join('\n\n') : answers[extra + i],
+    ])
+  }
+  // Fewer answers: reply to the newest messages only.
+  const answered = replies.slice(-answers.length)
+  return answered.map((reply, i) => [reply, answers[i]])
+}
+
+/** Send one answer to WeChat: text without markdown, then any media paths it names. */
+async function sendAnswer(bot: WeChatBot, reply: IncomingMessage, answer: string): Promise<void> {
+  await bot.stopTyping(reply.userId)
+  const finalText = answer.trim() ? answer : '[No response]'
+  const cleanText = stripMarkdown(finalText)
+  const mediaFiles = extractMediaPaths(finalText)
+  if (mediaFiles.length === 0) {
+    await bot.reply(reply, cleanText)
+    return
+  }
+  const textWithoutPaths = removeMediaPaths(cleanText, mediaFiles)
+  if (textWithoutPaths.trim()) await bot.reply(reply, textWithoutPaths)
+  for (const filePath of mediaFiles) {
+    try {
+      const data = await readFile(filePath)
+      await bot.reply(reply, { file: data, fileName: basename(filePath) })
+    } catch {
+      await bot.reply(reply, `[Failed to send file: ${basename(filePath)}]`)
+    }
+  }
+}
 
 function extractMediaPaths(text: string): string[] {
   const paths: string[] = []

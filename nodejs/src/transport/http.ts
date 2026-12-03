@@ -1,5 +1,7 @@
 import { ApiError, TransportError } from '../core/errors.js'
 import type { Logger } from '../logger/types.js'
+import { parseWeixinApiJson } from '../protocol/json.js'
+import { resolveFetch, type FetchFunction } from './fetch.js'
 import type { HttpRequestOptions, HttpResponse, RetryPolicy } from './types.js'
 
 const DEFAULT_RETRY_POLICY: RetryPolicy = {
@@ -23,8 +25,11 @@ export class HttpClient {
   private readonly retryPolicy: RetryPolicy
   private readonly logger: Logger
 
-  constructor(options: { logger: Logger; retryPolicy?: Partial<RetryPolicy> }) {
+  private readonly fetch: FetchFunction
+
+  constructor(options: { logger: Logger; retryPolicy?: Partial<RetryPolicy>; fetch?: FetchFunction }) {
     this.logger = options.logger.child('http')
+    this.fetch = resolveFetch(options.fetch)
     this.retryPolicy = { ...DEFAULT_RETRY_POLICY, ...options.retryPolicy }
   }
 
@@ -34,18 +39,19 @@ export class HttpClient {
   async request<T>(options: HttpRequestOptions): Promise<HttpResponse<T>> {
     let lastError: unknown
 
-    for (let attempt = 0; attempt <= this.retryPolicy.maxRetries; attempt++) {
+    const maxRetries = options.maxRetries ?? this.retryPolicy.maxRetries
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
         return await this.executeRequest<T>(options)
       } catch (error) {
         lastError = error
 
-        if (attempt < this.retryPolicy.maxRetries && this.retryPolicy.isRetryable(error)) {
+        if (attempt < maxRetries && this.retryPolicy.isRetryable(error)) {
           const delay = Math.min(
             this.retryPolicy.baseDelayMs * 2 ** attempt,
             this.retryPolicy.maxDelayMs,
           )
-          this.logger.debug(`Retry ${attempt + 1}/${this.retryPolicy.maxRetries} in ${delay}ms`, {
+          this.logger.debug(`Retry ${attempt + 1}/${maxRetries} in ${delay}ms`, {
             url: options.url,
           })
           await sleep(delay)
@@ -89,13 +95,16 @@ export class HttpClient {
     baseUrl: string,
     path: string,
     headers?: Record<string, string>,
+    options?: { timeoutMs?: number; signal?: AbortSignal; maxRetries?: number },
   ): Promise<T> {
     const url = new URL(path, normalizeBaseUrl(baseUrl)).toString()
     const response = await this.request<T>({
       method: 'GET',
       url,
       headers,
-      timeoutMs: 15_000,
+      timeoutMs: options?.timeoutMs ?? 15_000,
+      signal: options?.signal,
+      maxRetries: options?.maxRetries,
     })
     return response.data
   }
@@ -108,7 +117,7 @@ export class HttpClient {
 
     let response: Response
     try {
-      response = await fetch(url, {
+      response = await this.fetch(url, {
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -123,7 +132,7 @@ export class HttpClient {
     }
 
     const text = await response.text()
-    const data = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+    const data = text.trim() ? parseWeixinApiJson<Record<string, unknown>>(text) : {}
 
     // Check HTTP status
     if (!response.ok) {

@@ -20,7 +20,13 @@
 // ═══════════════════════════════════════════════════════════════════════
 
 // ── Core ────────────────────────────────────────────────────────────────
-export { WeChatBot, type WeChatBotOptions, type SendContent, type DownloadedMedia } from './core/client.js'
+export {
+  WeChatBot,
+  type WeChatBotOptions,
+  type SendContent,
+  type SendResult,
+  type DownloadedMedia,
+} from './core/client.js'
 export { TypedEmitter, type BotEventMap } from './core/events.js'
 export {
   ApiError,
@@ -42,6 +48,7 @@ export type {
   IncomingMessage,
   MessageContentType,
   QuotedMessage,
+  PartialText,
   VideoContent,
   VoiceContent,
 } from './message/types.js'
@@ -55,6 +62,7 @@ export {
   typeFilterMiddleware,
 } from './middleware/builtins.js'
 export type { MessageContext, Middleware, NextFunction } from './middleware/types.js'
+export type { FetchFunction } from './transport/fetch.js'
 
 // ── Media ───────────────────────────────────────────────────────────────
 export { MediaDownloader, MediaUploader } from './media/index.js'
@@ -68,7 +76,7 @@ export {
 } from './media/mime.js'
 export { silkToWav, SILK_SAMPLE_RATE } from './media/voice.js'
 export { downloadFromUrl, type RemoteDownloadResult } from './media/remote.js'
-export { stripMarkdown } from './media/markdown.js'
+export { protectUnderscores, stripMarkdown } from './media/markdown.js'
 
 // ── Storage ─────────────────────────────────────────────────────────────
 export { FileStorage, MemoryStorage } from './storage/index.js'

@@ -1,5 +1,6 @@
 import { MediaError } from '../core/errors.js'
 import type { Logger } from '../logger/types.js'
+import { resolveFetch, type FetchFunction } from '../transport/fetch.js'
 import { getExtensionFromContentTypeOrUrl } from './mime.js'
 
 /**
@@ -25,10 +26,11 @@ export interface RemoteDownloadResult {
  * @param url - HTTP or HTTPS URL
  * @param options.timeoutMs - Download timeout (default: 60_000)
  * @param options.logger - Optional logger
+ * @param options.fetch - Custom fetch, e.g. one that goes through a proxy
  */
 export async function downloadFromUrl(
   url: string,
-  options?: { timeoutMs?: number; logger?: Logger },
+  options?: { timeoutMs?: number; logger?: Logger; fetch?: FetchFunction },
 ): Promise<RemoteDownloadResult> {
   const logger = options?.logger
   const timeoutMs = options?.timeoutMs ?? 60_000
@@ -39,7 +41,7 @@ export async function downloadFromUrl(
 
   logger?.debug('Downloading remote media', { url: url.slice(0, 120) })
 
-  const response = await fetch(url, {
+  const response = await resolveFetch(options?.fetch)(url, {
     signal: AbortSignal.timeout(timeoutMs),
   })
 
