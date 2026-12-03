@@ -135,6 +135,7 @@ export class ILinkApi {
     cursor: string,
     signal?: AbortSignal,
   ): Promise<GetUpdatesResponse> {
+    // The poller owns retries so each attempt reuses its current cursor.
     return this.http.apiPost<GetUpdatesResponse>(
       baseUrl,
       this.route('/ilink/bot/getupdates'),
@@ -181,6 +182,7 @@ export class ILinkApi {
       this.route('/ilink/bot/getconfig'),
       { ilink_user_id: userId, context_token: contextToken, base_info: this.baseInfo() },
       buildAuthHeaders(token, this.routeTag),
+      { retry: true },
     )
   }
 
