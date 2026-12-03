@@ -71,7 +71,10 @@ func ClearCredentials(path string) error {
 
 // LoginOptions configures the login flow.
 type LoginOptions struct {
-	BaseURL   string
+	BaseURL string
+	// QRBaseURL is the host for the QR code requests. It defaults to the
+	// fixed iLink host. Set it to route the login through a proxy hub.
+	QRBaseURL string
 	CredPath  string
 	Force     bool
 	OnQRURL   func(url string)
@@ -125,6 +128,11 @@ func Login(ctx context.Context, client *protocol.Client, opts LoginOptions) (*Cr
 		baseURL = protocol.DefaultBaseURL
 	}
 
+	qrBaseURL := opts.QRBaseURL
+	if qrBaseURL == "" {
+		qrBaseURL = fixedQRBaseURL
+	}
+
 	stored, _ := LoadCredentials(opts.CredPath)
 	if !opts.Force && stored != nil {
 		return stored, nil
@@ -144,7 +152,7 @@ func Login(ctx context.Context, client *protocol.Client, opts LoginOptions) (*Cr
 			return nil, fmt.Errorf("QR code expired %d times — login aborted", maxQRRefreshCount)
 		}
 
-		qr, err := client.GetQRCode(ctx, fixedQRBaseURL, localTokenList)
+		qr, err := client.GetQRCode(ctx, qrBaseURL, localTokenList)
 		if err != nil {
 			return nil, fmt.Errorf("get QR code: %w", err)
 		}
@@ -156,7 +164,7 @@ func Login(ctx context.Context, client *protocol.Client, opts LoginOptions) (*Cr
 		}
 
 		lastStatus := ""
-		currentPollBaseURL := fixedQRBaseURL
+		currentPollBaseURL := qrBaseURL
 		// Pairing code awaiting server verification (pair-code login flow)
 		pendingVerifyCode := ""
 		for {

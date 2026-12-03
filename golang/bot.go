@@ -28,6 +28,8 @@ type MessageHandler func(msg *IncomingMessage)
 
 // Options configures a Bot instance.
 type Options struct {
+	// BaseURL is the iLink API host. When set, the QR login also uses it, so
+	// a proxy hub can serve the login. After login the server's host is used.
 	BaseURL   string
 	CredPath  string
 	LogLevel  string // "debug", "info", "warn", "error", "silent"
@@ -58,16 +60,19 @@ type Options struct {
 
 // Bot is the main WeChat bot client.
 type Bot struct {
-	opts          Options
-	client        *protocol.Client
-	creds         *auth.Credentials
-	handlers      []MessageHandler
-	contextTokens sync.Map // map[string]string
-	cursor        string
-	stopped       bool
-	mu            sync.Mutex
-	cancelPoll    context.CancelFunc
-	messageCache  *messageCache
+	opts Options
+	// configuredBaseURL is the BaseURL option as given. Login overwrites
+	// opts.BaseURL with the server's host; the QR login uses this one.
+	configuredBaseURL string
+	client            *protocol.Client
+	creds             *auth.Credentials
+	handlers          []MessageHandler
+	contextTokens     sync.Map // map[string]string
+	cursor            string
+	stopped           bool
+	mu                sync.Mutex
+	cancelPoll        context.CancelFunc
+	messageCache      *messageCache
 }
 
 // New creates a new Bot instance.
@@ -76,6 +81,7 @@ func New(opts ...Options) *Bot {
 	if len(opts) > 0 {
 		o = opts[0]
 	}
+	configuredBaseURL := o.BaseURL
 	if o.BaseURL == "" {
 		o.BaseURL = protocol.DefaultBaseURL
 	}
@@ -88,9 +94,10 @@ func New(opts ...Options) *Bot {
 		cacheSize = 1000
 	}
 	return &Bot{
-		opts:         o,
-		client:       client,
-		messageCache: newMessageCache(cacheSize),
+		opts:              o,
+		configuredBaseURL: configuredBaseURL,
+		client:            client,
+		messageCache:      newMessageCache(cacheSize),
 	}
 }
 
@@ -98,6 +105,7 @@ func New(opts ...Options) *Bot {
 func (b *Bot) Login(ctx context.Context, force bool) (*Credentials, error) {
 	creds, err := auth.Login(ctx, b.client, auth.LoginOptions{
 		BaseURL:      b.opts.BaseURL,
+		QRBaseURL:    b.configuredBaseURL,
 		CredPath:     b.opts.CredPath,
 		Force:        force,
 		OnQRURL:      b.opts.OnQRURL,

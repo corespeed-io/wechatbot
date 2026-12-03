@@ -84,6 +84,7 @@ async def login(
     api: ILinkApi,
     *,
     base_url: str = DEFAULT_BASE_URL,
+    qr_base_url: str | None = None,
     cred_path: Path | None = None,
     force: bool = False,
     on_qr_url: Callable[[str], None] | None = None,
@@ -91,7 +92,12 @@ async def login(
     on_expired: Callable[[], None] | None = None,
     on_verify_code: Callable[[bool], str] | None = None,
 ) -> Credentials:
-    """QR code login. Returns stored credentials if available and force=False."""
+    """QR code login. Returns stored credentials if available and force=False.
+
+    ``qr_base_url`` is the host for the QR code requests. It defaults to the
+    fixed iLink host. Set it to route the login through a proxy hub.
+    """
+    qr_base_url = qr_base_url or FIXED_QR_BASE_URL
     stored = await load_credentials(cred_path)
     if not force and stored:
         return stored
@@ -108,7 +114,7 @@ async def login(
                 f"QR code expired {MAX_QR_REFRESH_COUNT} times — login aborted"
             )
 
-        qr = await api.get_qr_code(FIXED_QR_BASE_URL, local_token_list)
+        qr = await api.get_qr_code(qr_base_url, local_token_list)
         qr_url = qr["qrcode_img_content"]
 
         if on_qr_url:
@@ -117,7 +123,7 @@ async def login(
             print(f"[wechatbot] Scan this URL in WeChat: {qr_url}", file=sys.stderr)
 
         last_status = ""
-        current_poll_base_url = FIXED_QR_BASE_URL
+        current_poll_base_url = qr_base_url
         # Pairing code awaiting server verification (pair-code login flow)
         pending_verify_code: str | None = None
         while True:

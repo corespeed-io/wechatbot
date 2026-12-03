@@ -56,6 +56,8 @@ async fn read_verify_code_from_stdin(is_retry: bool) -> Result<String> {
 
 /// Bot configuration options.
 pub struct BotOptions {
+    /// iLink API host. When set, the QR login also uses it, so a proxy hub
+    /// can serve the login. After login the server's host is used.
     pub base_url: Option<String>,
     pub cred_path: Option<String>,
     pub on_qr_url: Option<Box<dyn Fn(&str) + Send + Sync>>,
@@ -107,6 +109,8 @@ pub struct WeChatBot {
     handlers: Mutex<Vec<MessageHandler>>,
     cursor: RwLock<String>,
     base_url: RwLock<String>,
+    /// The `base_url` option as given. Login overwrites `base_url`, not this.
+    configured_base_url: Option<String>,
     cred_path: Option<String>,
     stopped: RwLock<bool>,
     on_qr_url: Option<Box<dyn Fn(&str) + Send + Sync>>,
@@ -131,8 +135,10 @@ impl WeChatBot {
             cursor: RwLock::new(String::new()),
             base_url: RwLock::new(
                 opts.base_url
+                    .clone()
                     .unwrap_or_else(|| protocol::DEFAULT_BASE_URL.to_string()),
             ),
+            configured_base_url: opts.base_url,
             cred_path: opts.cred_path,
             stopped: RwLock::new(false),
             on_qr_url: opts.on_qr_url,
@@ -150,6 +156,10 @@ impl WeChatBot {
     /// Login via QR code. Returns credentials on success.
     pub async fn login(&self, force: bool) -> Result<Credentials> {
         let base_url = self.base_url.read().await.clone();
+        let qr_base_url = self
+            .configured_base_url
+            .clone()
+            .unwrap_or_else(|| Self::FIXED_QR_BASE_URL.to_string());
 
         let stored = self.load_credentials().await?;
         if !force {
@@ -182,7 +192,7 @@ impl WeChatBot {
 
             let qr = self
                 .client
-                .get_qr_code(Self::FIXED_QR_BASE_URL, &local_token_list)
+                .get_qr_code(&qr_base_url, &local_token_list)
                 .await?;
 
             if let Some(ref cb) = self.on_qr_url {
@@ -192,7 +202,7 @@ impl WeChatBot {
             }
 
             let mut last_status = String::new();
-            let mut current_poll_base_url = Self::FIXED_QR_BASE_URL.to_string();
+            let mut current_poll_base_url = qr_base_url.clone();
             // Pairing code awaiting server verification (pair-code login flow)
             let mut pending_verify_code: Option<String> = None;
             loop {

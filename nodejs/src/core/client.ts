@@ -69,7 +69,11 @@ export interface WeChatBotOptions {
   signal?: AbortSignal
   /** Automatically start QR login after session expiry. Defaults to true. */
   autoRelogin?: boolean
-  /** Base URL for the iLink API (default: https://ilinkai.weixin.qq.com) */
+  /**
+   * Base URL for the iLink API (default: https://ilinkai.weixin.qq.com).
+   * When set, the QR login also uses it, so a proxy hub can serve the login.
+   * After login the SDK uses the host the server returns.
+   */
   baseUrl?: string
   /** Storage backend: 'file', 'memory', or a custom Storage instance */
   storage?: 'file' | 'memory' | Storage
@@ -237,6 +241,8 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
   // ── State ───────────────────────────────────────────────────────────
   private baseUrl: string
+  /** The `baseUrl` option as the user gave it. Login overwrites `baseUrl`, not this. */
+  private readonly configuredBaseUrl?: string
   private credentials?: Credentials
   private messageHandlers: Array<(msg: IncomingMessage) => void | Promise<void>> = []
   private runPromise: Promise<void> | null = null
@@ -249,6 +255,7 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
     // Initialize foundational components
     this.baseUrl = options.baseUrl ?? DEFAULT_BASE_URL
+    this.configuredBaseUrl = options.baseUrl
     this.loginCallbacks = options.loginCallbacks
     this.logger = options.logger ?? createLogger({ level: options.logLevel ?? 'info' })
     this.storage = resolveStorage(options)
@@ -289,6 +296,7 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
     const creds = await this.auth.login({
       force: options.force,
       baseUrl: this.baseUrl,
+      qrBaseUrl: this.configuredBaseUrl,
       callbacks: { ...this.loginCallbacks, ...options.callbacks },
     })
 

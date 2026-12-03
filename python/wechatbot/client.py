@@ -86,6 +86,9 @@ class WeChatBot:
         verify_pin: bool = False,
     ) -> None:
         self._base_url = base_url or DEFAULT_BASE_URL
+        # The base_url argument as given. Login overwrites _base_url, not this.
+        # When set, the QR login also uses it, so a proxy hub can serve it.
+        self._configured_base_url = base_url
         self._cred_path = Path(cred_path) if cred_path else None
         self._on_qr_url = on_qr_url
         self._on_scanned = on_scanned
@@ -111,6 +114,7 @@ class WeChatBot:
         creds = await login(
             self._api,
             base_url=self._base_url,
+            qr_base_url=self._configured_base_url,
             cred_path=self._cred_path,
             force=force,
             on_qr_url=self._on_qr_url,

@@ -50,6 +50,11 @@ export class Authenticator {
   async login(options: {
     force?: boolean
     baseUrl?: string
+    /**
+     * Host for the QR code requests. Defaults to the fixed iLink host.
+     * Set it to route the login through a proxy hub (PR #83).
+     */
+    qrBaseUrl?: string
     callbacks?: QrLoginCallbacks
   } = {}): Promise<Credentials> {
     const baseUrl = options.baseUrl ?? DEFAULT_BASE_URL
@@ -62,7 +67,7 @@ export class Authenticator {
       }
     }
 
-    return this.qrLogin(baseUrl, options.callbacks)
+    return this.qrLogin(baseUrl, options.qrBaseUrl ?? FIXED_QR_BASE_URL, options.callbacks)
   }
 
   /**
@@ -84,7 +89,7 @@ export class Authenticator {
    * - Handles `scaned_but_redirect` for IDC redirect
    * - Limits QR refreshes to MAX_QR_REFRESH_COUNT
    */
-  private async qrLogin(baseUrl: string, callbacks?: QrLoginCallbacks): Promise<Credentials> {
+  private async qrLogin(baseUrl: string, qrBaseUrl: string, callbacks?: QrLoginCallbacks): Promise<Credentials> {
     let qrRefreshCount = 0
 
     // Send known local tokens so the server can answer `binded_redirect`
@@ -99,7 +104,7 @@ export class Authenticator {
       }
 
       this.logger.info(`Requesting QR code... (${qrRefreshCount}/${MAX_QR_REFRESH_COUNT})`)
-      const qr = await this.api.getQrCode(FIXED_QR_BASE_URL, localTokenList)
+      const qr = await this.api.getQrCode(qrBaseUrl, localTokenList)
 
       // Pass QR URL to developer's callback — display is their responsibility
       if (callbacks?.onQrUrl) {
@@ -113,7 +118,7 @@ export class Authenticator {
 
       let lastStatus: string | undefined
       // Current polling URL; may be updated on IDC redirect
-      let currentPollBaseUrl = FIXED_QR_BASE_URL
+      let currentPollBaseUrl = qrBaseUrl
       // Pairing code awaiting server verification (pair-code login flow)
       let pendingVerifyCode: string | undefined
 
