@@ -23,7 +23,7 @@ const (
 	DefaultBaseURL = "https://ilinkai.weixin.qq.com"
 	CDNBaseURL     = "https://novac2c.cdn.weixin.qq.com/c2c"
 	// SDKVersion is this Go module's own version.
-	SDKVersion = "0.3.0"
+	SDKVersion = "0.4.0"
 	// UpstreamProtocolVersion is the openclaw-weixin release whose wire
 	// protocol this SDK implements. The server reads the first three numbers
 	// of channel_version as the openclaw-weixin version, so they must be this
