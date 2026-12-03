@@ -1,4 +1,10 @@
-import { MessageItemType, MessageType, type WireMessage, type WireMessageItem } from '../protocol/types.js'
+import {
+  MessageItemType,
+  MessageType,
+  type RefMessage,
+  type WireMessage,
+  type WireMessageItem,
+} from '../protocol/types.js'
 import type {
   FileContent,
   ImageContent,
@@ -76,6 +82,7 @@ export class MessageParser {
     }
 
     return {
+      messageId: wire.message_id,
       userId: wire.from_user_id,
       text: extractText(wire.item_list),
       type: detectPrimaryType(wire.item_list),
@@ -135,11 +142,15 @@ function extractText(items: WireMessageItem[]): string {
   return parts.join('\n')
 }
 
-function parseRefMessage(ref: { title?: string; message_item?: WireMessageItem }): QuotedMessage {
+function parseRefMessage(ref: RefMessage): QuotedMessage {
   const result: QuotedMessage = { title: ref.title }
+  const messageId = ref.svr_id?.trim() || ref.message_item?.msg_id?.trim()
+  if (messageId) result.messageId = messageId
+  if (ref.partial_text) result.partialText = ref.partial_text
 
   if (ref.message_item) {
-    result.type = detectPrimaryType([ref.message_item])
+    // type 0 is an empty placeholder item (ID-only quote): leave type unset.
+    if (ref.message_item.type) result.type = detectPrimaryType([ref.message_item])
     if (ref.message_item.text_item?.text) {
       result.text = ref.message_item.text_item.text
     }

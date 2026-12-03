@@ -91,6 +91,10 @@ bot.run().await?;
 | 🔒 CDN 加密 | AES-128-ECB，支持双密钥格式 |
 | ♻️ 会话恢复 | 会话过期（`-14`）自动重新登录 |
 | 📝 智能分片 | 按自然边界拆分文本（段落 → 行 → 空格） |
+| 💭 引用消息 | 新版微信只发送被引用消息的 ID；SDK 用内存缓存补全引用内容，发送接口返回 `message_id` |
+| 🔄 协议同步 | 对齐上游 [openclaw-weixin](https://github.com/Tencent/openclaw-weixin) 3.0 协议，每周自动检查上游新版本 |
+
+微信侧的限制（24 小时内才能主动发消息、不支持群聊、不能发语音条、文本按 Markdown 渲染）见 [docs/protocol.md](docs/protocol.md#known-limits)。
 
 ### Node.js 独有功能
 

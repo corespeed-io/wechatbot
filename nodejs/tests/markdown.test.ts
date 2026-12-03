@@ -84,3 +84,13 @@ Check [this link](http://example.com) for more.`
     expect(stripMarkdown('1. first\n2. second')).toBe('first\nsecond')
   })
 })
+
+describe('protectUnderscores', () => {
+  it('replaces underscores outside code with the full-width form', async () => {
+    const { protectUnderscores } = await import('../src/media/markdown.js')
+    expect(protectUnderscores('EPS_manuscript_CN.pdf')).toBe('EPS＿manuscript＿CN.pdf')
+    expect(protectUnderscores('run `my_func` then ```\na_b\n``` ok_1')).toBe(
+      'run `my_func` then ```\na_b\n``` ok＿1',
+    )
+  })
+})
