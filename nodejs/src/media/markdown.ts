@@ -64,3 +64,22 @@ export function stripMarkdown(text: string): string {
 
   return result.trim()
 }
+
+/** Full-width low line (U+FF3F). WeChat shows it as a character, not markup. */
+export const FULLWIDTH_UNDERSCORE = '＿'
+
+/**
+ * Keep underscores visible in WeChat.
+ *
+ * WeChat renders bot text as Markdown, so `EPS_manuscript_CN.pdf` shows as
+ * `EPSmanuscriptCN.pdf` and `\_` does not help (issue #79). This replaces
+ * every `_` outside code spans and fences with the full-width `＿`
+ * (U+FF3F), which WeChat shows as is. Text the user copies then contains `＿`,
+ * not `_`, so do not use it for strings the user must paste back exactly.
+ */
+export function protectUnderscores(text: string): string {
+  return text
+    .split(/(```[\s\S]*?```|`[^`\n]*`)/)
+    .map((part, i) => (i % 2 === 1 ? part : part.replaceAll('_', FULLWIDTH_UNDERSCORE)))
+    .join('')
+}

@@ -1,6 +1,6 @@
 {
   "name": "@wechatbot/pi-agent",
-  "version": "0.1.3",
+  "version": "0.2.1",
   "description": "Pi extension — type /wechat, scan QR code, chat with Pi from WeChat",
   "type": "module",
   "keywords": ["pi-package"],
@@ -19,14 +19,14 @@
     "extensions": ["./src/index.ts"]
   },
   "dependencies": {
-    "@wechatbot/wechatbot": "^2.0.1",
+    "@wechatbot/wechatbot": "^2.3.0",
     "qrcode-terminal": "^0.12.0"
   },
   "peerDependencies": {
-    "@mariozechner/pi-coding-agent": "*"
+    "@earendil-works/pi-coding-agent": ">=0.74"
   },
   "devDependencies": {
-    "@mariozechner/pi-coding-agent": "*",
+    "@earendil-works/pi-coding-agent": "^1.7.0",
     "@types/node": "^22.0.0",
     "typescript": "^5.9.3"
   }

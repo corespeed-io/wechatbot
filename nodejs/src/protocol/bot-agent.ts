@@ -1,7 +1,7 @@
-import { CHANNEL_VERSION } from './types.js'
+import { SDK_VERSION } from './types.js'
 
 /** Default `bot_agent` when none is configured or the configured value is invalid. */
-export const DEFAULT_BOT_AGENT = `WeChatBot/${CHANNEL_VERSION}`
+export const DEFAULT_BOT_AGENT = `WeChatBot/${SDK_VERSION}`
 
 /** Maximum length (bytes) of the sanitized `bot_agent` string. */
 const BOT_AGENT_MAX_LEN = 256

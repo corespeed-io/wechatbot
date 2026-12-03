@@ -7,6 +7,8 @@ export interface HttpRequestOptions {
   signal?: AbortSignal
   /** Retry transient transport and timeout failures. Defaults to false. */
   retry?: boolean
+  /** Override the client's retry count when `retry` is true. */
+  maxRetries?: number
 }
 
 export interface HttpResponse<T = unknown> {

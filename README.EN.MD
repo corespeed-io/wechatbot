@@ -142,6 +142,10 @@ All SDKs share the following capabilities:
 | 🔒 CDN Encryption | AES-128-ECB with dual-key format support |
 | ♻️ Session Recovery | Auto re-login on session expiry (`-14`) |
 | 📝 Smart Chunking | Split text by natural boundaries (paragraphs → lines → spaces) |
+| 💭 Quoted Messages | Newer WeChat clients send only the quoted message's ID; the SDKs fill in the text from an in-memory cache, and sends return the `message_id` |
+| 🔄 Protocol Sync | Matches the upstream [openclaw-weixin](https://github.com/Tencent/openclaw-weixin) 3.0 protocol; a weekly job checks for new upstream versions |
+
+WeChat's own limits (the bot can message a user only within 24 hours of the user's last message, no group chats, no outbound voice notes, text rendered as Markdown) are listed in [docs/protocol.md](docs/protocol.md#known-limits).
 
 ### Node.js Exclusive Features
 

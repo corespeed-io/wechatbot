@@ -18,4 +18,4 @@ export {
 } from './mime.js'
 export { silkToWav, SILK_SAMPLE_RATE } from './voice.js'
 export { downloadFromUrl, type RemoteDownloadResult } from './remote.js'
-export { stripMarkdown } from './markdown.js'
+export { protectUnderscores, stripMarkdown } from './markdown.js'

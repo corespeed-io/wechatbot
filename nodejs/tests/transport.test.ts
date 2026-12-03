@@ -23,19 +23,18 @@ describe('iLink request retries', () => {
     expect(attempts).toBe(2)
   })
 
-  it('retries QR status queries after a timeout', async () => {
+  it('does not retry QR status queries, because a timeout means wait', async () => {
     let attempts = 0
     vi.stubGlobal('fetch', vi.fn(async () => {
       attempts++
-      if (attempts === 1) throw new DOMException('request timed out', 'TimeoutError')
-      return Response.json({ status: 'wait' })
+      throw new DOMException('request timed out', 'TimeoutError')
     }))
 
     const api = new ILinkApi(createHttpClient())
     const result = await api.pollQrStatus('https://wechat.test', 'qr-token')
 
     expect(result.status).toBe('wait')
-    expect(attempts).toBe(2)
+    expect(attempts).toBe(1)
   })
 
   it('does not retry sendMessage after an ambiguous timeout', async () => {
@@ -72,13 +71,13 @@ describe('iLink request retries', () => {
     vi.stubGlobal('fetch', vi.fn(async () => {
       attempts++
       if (attempts === 1) throw new TypeError('connection reset')
-      return Response.json({ status: 'wait' })
+      return Response.json({ typing_ticket: 'ticket' })
     }))
 
     const api = new ILinkApi(createHttpClient())
-    const result = await api.pollQrStatus('https://wechat.test', 'qr-token')
+    const result = await api.getConfig('https://wechat.test', 'token', 'user', 'context')
 
-    expect(result.status).toBe('wait')
+    expect(result.typing_ticket).toBe('ticket')
     expect(attempts).toBe(2)
   })
 })

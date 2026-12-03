@@ -11,6 +11,14 @@ import type { Credentials, QrLoginCallbacks } from './types.js'
 const QR_POLL_INTERVAL_MS = 2_000
 /** Maximum number of times to refresh the QR code before giving up. */
 const MAX_QR_REFRESH_COUNT = 3
+/**
+ * Any status that contains this marker asks for the digits shown on the phone
+ * (`need_verifycode`, `confirmed_but_need_verifycode`, …), as upstream does.
+ */
+export function statusNeedsVerifyCode(status: string): boolean {
+  return status.includes('need_verifycode')
+}
+
 /** Fixed API base URL for QR code requests (matches npm package). */
 const FIXED_QR_BASE_URL = 'https://ilinkai.weixin.qq.com'
 
@@ -97,7 +105,10 @@ export class Authenticator {
       if (callbacks?.onQrUrl) {
         await callbacks.onQrUrl(qr.qrcode_img_content)
       } else {
-        this.logger.info(`Scan this QR code in WeChat: ${qr.qrcode_img_content}`)
+        // Warn level: without a callback this line is the only way to get the QR.
+        this.logger.warn(
+          `Scan this QR code in WeChat (pass loginCallbacks.onQrUrl to handle it yourself): ${qr.qrcode_img_content}`,
+        )
       }
 
       let lastStatus: string | undefined
@@ -151,7 +162,7 @@ export class Authenticator {
         }
 
         // Pair-code challenge: ask the user for the digits shown in WeChat
-        if (status.status === 'need_verifycode') {
+        if (statusNeedsVerifyCode(status.status)) {
           const isRetry = pendingVerifyCode !== undefined
           pendingVerifyCode = await this.promptVerifyCode(isRetry, callbacks)
           continue // Re-poll immediately with the code attached
@@ -208,6 +219,14 @@ export class Authenticator {
   ): Promise<string> {
     if (callbacks?.onVerifyCode) {
       return callbacks.onVerifyCode(isRetry)
+    }
+
+    if (!process.stdin.isTTY) {
+      throw new AuthError(
+        'WeChat asked for the pairing code shown on the phone, but no ' +
+          'loginCallbacks.onVerifyCode was given and stdin is not a terminal. ' +
+          'Pass onVerifyCode to supply the code.',
+      )
     }
 
     const prompt = isRetry
