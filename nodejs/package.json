@@ -1,6 +1,6 @@
 {
   "name": "@wechatbot/wechatbot",
-  "version": "2.1.1",
+  "version": "2.3.1",
   "description": "WeChat iLink Bot SDK — modular, extensible, production-grade",
   "type": "module",
   "exports": {
@@ -33,6 +33,6 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.5.4",
-    "vitest": "^3.0.0"
+    "vitest": "^4.1.8"
   }
 }

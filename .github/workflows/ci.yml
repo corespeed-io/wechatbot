@@ -22,7 +22,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
+      # npm 10 (bundled with Node 22) crashes in its peer resolver on
+      # vitest 4 ("Cannot read properties of null (reading 'edgesOut')").
+      - run: npx --yes npm@11 install
       - run: npm run build
       - run: npx vitest run
         env:
@@ -60,7 +62,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          # Go ≤1.23.2 binaries lack LC_UUID and are killed by dyld on current
+          # macos-latest runner images; use a current stable toolchain.
+          go-version: "stable"
       - run: go build ./...
       - run: go test ./...
 
@@ -80,4 +84,7 @@ jobs:
       - run: cargo build
         working-directory: rust
       - run: cargo test
+        working-directory: rust
+      - name: Build without OpenSSL (rustls)
+        run: cargo check --no-default-features --features rustls-tls
         working-directory: rust

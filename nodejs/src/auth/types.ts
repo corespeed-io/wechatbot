@@ -13,4 +13,11 @@ export interface QrLoginCallbacks {
   onScanned?: () => void
   /** Called when the QR code has expired and a new one will be requested. */
   onExpired?: () => void
+  /**
+   * Called when the server requires a pairing code (the digits shown in
+   * WeChat on the user's phone). `isRetry` is true when a previously
+   * submitted code was rejected. Defaults to a stdin prompt when stdin is a
+   * terminal; otherwise login fails with an AuthError.
+   */
+  onVerifyCode?: (isRetry: boolean) => string | Promise<string>
 }

@@ -15,7 +15,7 @@
 
 [English](README.EN.MD)
 
-5 分钟让任何 Agent 接入微信。灵感来自 [openclaw-weixin-cli](https://www.npmjs.com/package/@tencent-weixin/openclaw-weixin)。
+5 分钟让任何 Agent 接入微信。灵感来自 [openclaw-weixin](https://github.com/Tencent/openclaw-weixin)。
 
 ## 📦 SDK 一览
 
@@ -91,6 +91,10 @@ bot.run().await?;
 | 🔒 CDN 加密 | AES-128-ECB，支持双密钥格式 |
 | ♻️ 会话恢复 | 会话过期（`-14`）自动重新登录 |
 | 📝 智能分片 | 按自然边界拆分文本（段落 → 行 → 空格） |
+| 💭 引用消息 | 新版微信只发送被引用消息的 ID；SDK 用内存缓存补全引用内容，发送接口返回 `message_id` |
+| 🔄 协议同步 | 对齐上游 [openclaw-weixin](https://github.com/Tencent/openclaw-weixin) 3.0 协议，每周自动检查上游新版本 |
+
+微信侧的限制（24 小时内才能主动发消息、不支持群聊、不能发语音条、文本按 Markdown 渲染）见 [docs/protocol.md](docs/protocol.md#known-limits)。
 
 ### Node.js 独有功能
 
@@ -101,6 +105,34 @@ bot.run().await?;
 | 🎯 类型化事件 | 完整 IntelliSense 生命周期监控 |
 | 📝 结构化日志 | 分级、上下文感知、可插拔传输 |
 | 🏗️ 消息构建器 | `.text().image().file().build()` 链式 API |
+
+## 👥 多租户 / 多账号
+
+每个 Bot 实例完全隔离（独立 HTTP 客户端、事件、消息轮询器），无全局状态、不占本地端口——一个后端进程可以同时运行多个微信账号。二维码通过回调返回，可推给 Web 前端让每个用户在自己的页面上扫码：
+
+```typescript
+// 每个租户一个实例，凭证按租户隔离
+const bot = new WeChatBot({
+  storage: new PostgresStorage(pool, tenantId),  // 或 { storageDir: `/data/${tenantId}` }
+})
+
+await bot.login({
+  callbacks: {
+    onQrUrl: (url) => pushQrToWebUI(tenantId, url),  // 推给该用户的页面扫码
+    onScanned: () => notify(tenantId, '已扫码，等待确认'),
+    onExpired: () => refreshQr(tenantId),
+  },
+})
+await bot.start()
+```
+
+三条注意事项：
+
+1. **存储隔离** — 每个账号必须有独立的 `storageDir` 或存储命名空间，共用会互相覆盖凭证。
+2. **单账号单实例** — 同一账号在全集群只能有一个实例轮询消息，否则游标互相覆盖；多机部署用 advisory lock 或租约表选主。
+3. **重启免扫码** — 凭证已持久化，重启后 `login()` 自动恢复会话。
+
+完整示例（含 PostgreSQL 自定义存储）见 [Node.js SDK 文档](https://github.com/jiweiyuan/wechatbot-landing)。
 
 ## 🏗 架构
 
@@ -179,6 +211,10 @@ wechatbot/
     ├── protocol.md        #   iLink API 协议规范
     └── architecture.md    #   架构 & SDK 对比
 ```
+
+## ⭐ Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=corespeed-io/wechatbot&type=Date)](https://star-history.com/#corespeed-io/wechatbot&Date)
 
 ## 📄 License
 

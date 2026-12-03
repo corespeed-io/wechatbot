@@ -4,6 +4,7 @@
 // ═══════════════════════════════════════════════════════════════════════
 
 import { readFileSync } from 'node:fs'
+import type { PartialText } from '../message/partial-quote.js'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -22,7 +23,22 @@ function readVersionFromPackageJson(): string {
   }
 }
 
-export const CHANNEL_VERSION = readVersionFromPackageJson()
+/** This SDK's own package version. */
+export const SDK_VERSION = readVersionFromPackageJson()
+
+/**
+ * The openclaw-weixin release whose wire protocol this SDK implements.
+ * The server reads the first three numbers of `channel_version` as the
+ * openclaw-weixin version, so they must be this value — not the SDK version.
+ * Bump it after each upstream sync (see docs/protocol.md).
+ */
+export const UPSTREAM_PROTOCOL_VERSION = '3.0.0'
+
+/**
+ * `base_info.channel_version`: upstream version first, our own version as a
+ * suffix that the server ignores, e.g. `3.0.0/wechatbot-node-2.3.0`.
+ */
+export const CHANNEL_VERSION = `${UPSTREAM_PROTOCOL_VERSION}/wechatbot-node-${SDK_VERSION}`
 
 // ── Enums ──────────────────────────────────────────────────────────────
 
@@ -56,6 +72,8 @@ export enum MediaType {
 
 export interface BaseInfo {
   channel_version: string
+  /** UA-style identifier of the app driving this bot (e.g. "MyApp/1.2 (prod)"). */
+  bot_agent?: string
 }
 
 export interface CDNMedia {
@@ -112,10 +130,16 @@ export interface VideoItem {
 export interface RefMessage {
   title?: string
   message_item?: WireMessageItem
+  /** Server ID of the quoted message. Newer clients send this instead of its content. */
+  svr_id?: string
+  /** Present when the user quoted only part of the message. */
+  partial_text?: PartialText
 }
 
 export interface WireMessageItem {
   type: MessageItemType
+  /** uint64 on the wire; parsed losslessly as a string. */
+  msg_id?: string
   text_item?: TextItem
   image_item?: ImageItem
   voice_item?: VoiceItem
@@ -126,7 +150,8 @@ export interface WireMessageItem {
 
 export interface WireMessage {
   seq?: number
-  message_id?: number
+  /** uint64 on the wire; parsed losslessly as a string. */
+  message_id?: string
   from_user_id: string
   to_user_id: string
   client_id: string
@@ -170,6 +195,13 @@ export interface SendMessageRequest {
   base_info: BaseInfo
 }
 
+export interface SendMessageResponse {
+  ret?: number
+  errmsg?: string
+  /** Server-assigned ID of the sent message (uint64, parsed as a string). */
+  message_id?: string
+}
+
 export interface SendTypingRequest {
   ilink_user_id: string
   typing_ticket: string
@@ -190,7 +222,16 @@ export interface QrCodeResponse {
 }
 
 export interface QrStatusResponse {
-  status: 'wait' | 'scaned' | 'confirmed' | 'expired' | 'scaned_but_redirect'
+  status:
+    | 'wait'
+    | 'scaned'
+    | 'confirmed'
+    | 'expired'
+    | 'scaned_but_redirect'
+    | 'binded_redirect'
+    | 'need_verifycode'
+    | 'confirmed_but_need_verifycode'
+    | 'verify_code_blocked'
   bot_token?: string
   ilink_bot_id?: string
   ilink_user_id?: string

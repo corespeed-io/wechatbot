@@ -55,7 +55,7 @@ type CDNMedia struct {
 	AESKey            string `json:"aes_key"`
 	EncryptType       int    `json:"encrypt_type,omitempty"`
 	// FullURL is the complete download URL returned by server; when set, use directly.
-	FullURL           string `json:"full_url,omitempty"`
+	FullURL string `json:"full_url,omitempty"`
 }
 
 // TextItem holds text content.
@@ -104,11 +104,17 @@ type VideoItem struct {
 type RefMessage struct {
 	Title       string       `json:"title,omitempty"`
 	MessageItem *MessageItem `json:"message_item,omitempty"`
+	// SvrID is the server ID of the quoted message. Newer clients send this
+	// instead of the quoted content.
+	SvrID ID `json:"svr_id,omitempty"`
+	// PartialText is present when the user quoted only part of the message.
+	PartialText *PartialText `json:"partial_text,omitempty"`
 }
 
 // MessageItem is a single content item within a message.
 type MessageItem struct {
 	Type      MessageItemType `json:"type"`
+	MsgID     ID              `json:"msg_id,omitempty"`
 	TextItem  *TextItem       `json:"text_item,omitempty"`
 	ImageItem *ImageItem      `json:"image_item,omitempty"`
 	VoiceItem *VoiceItem      `json:"voice_item,omitempty"`
@@ -119,16 +125,16 @@ type MessageItem struct {
 
 // WireMessage is the raw message from the iLink API.
 type WireMessage struct {
-	Seq          int64           `json:"seq,omitempty"`
-	MessageID    int64           `json:"message_id,omitempty"`
-	FromUserID   string          `json:"from_user_id"`
-	ToUserID     string          `json:"to_user_id"`
-	ClientID     string          `json:"client_id"`
-	CreateTimeMs int64           `json:"create_time_ms"`
-	MessageType  MessageType     `json:"message_type"`
-	MessageState MessageState    `json:"message_state"`
-	ContextToken string          `json:"context_token"`
-	ItemList     []MessageItem   `json:"item_list"`
+	Seq          int64         `json:"seq,omitempty"`
+	MessageID    ID            `json:"message_id,omitempty"`
+	FromUserID   string        `json:"from_user_id"`
+	ToUserID     string        `json:"to_user_id"`
+	ClientID     string        `json:"client_id"`
+	CreateTimeMs int64         `json:"create_time_ms"`
+	MessageType  MessageType   `json:"message_type"`
+	MessageState MessageState  `json:"message_state"`
+	ContextToken string        `json:"context_token"`
+	ItemList     []MessageItem `json:"item_list"`
 }
 
 // ContentType is the primary type of an incoming message.
@@ -144,6 +150,9 @@ const (
 
 // IncomingMessage is a parsed, user-friendly representation.
 type IncomingMessage struct {
+	// MessageID is the server message ID (uint64 as a string). A later quote
+	// refers to this ID.
+	MessageID     string
 	UserID        string
 	Text          string
 	Type          ContentType
@@ -194,9 +203,30 @@ type VideoContent struct {
 
 // QuotedMessage represents a referenced message.
 type QuotedMessage struct {
-	Title string
-	Text  string
-	Type  ContentType
+	// MessageID is the server ID of the quoted message. Newer WeChat clients
+	// send only this ID; the SDK then fills Text from its message cache when
+	// it has seen the message (see Options.MessageCacheSize).
+	MessageID string
+	Title     string
+	// Text is the quoted text. For a partial quote, only the quoted part when
+	// it can be resolved.
+	Text string
+	Type ContentType
+	// FromBot reports whether this bot sent the quoted message. Nil when the
+	// message is not in the cache.
+	FromBot *bool
+	// PartialText is present when the user quoted only part of the message.
+	PartialText *PartialText
+}
+
+// SendResult is the result of a send.
+type SendResult struct {
+	// MessageID is the server-assigned message ID (uint64 as a string). For
+	// long text split into chunks, the ID of the last chunk. Empty when the
+	// server returned none.
+	MessageID string
+	// CaptionMessageID is the ID of the separate caption message, if any.
+	CaptionMessageID string
 }
 
 // DownloadedMedia is the result of downloading media from a message.

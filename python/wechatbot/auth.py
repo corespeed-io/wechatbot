@@ -18,6 +18,7 @@ DEFAULT_CRED_DIR = Path.home() / ".wechatbot"
 DEFAULT_CRED_PATH = DEFAULT_CRED_DIR / "credentials.json"
 QR_POLL_INTERVAL = 2.0
 MAX_QR_REFRESH_COUNT = 3
+FIXED_QR_BASE_URL = "https://ilinkai.weixin.qq.com"
 
 
 async def load_credentials(path: Path | None = None) -> Credentials | None:
@@ -56,21 +57,54 @@ async def clear_credentials(path: Path | None = None) -> None:
     target.unlink(missing_ok=True)
 
 
+def status_needs_verify_code(status: str) -> bool:
+    """Any status containing need_verifycode asks for the phone's digits
+    (need_verifycode, confirmed_but_need_verifycode, ...), as upstream does."""
+    return "need_verifycode" in status
+
+
+async def _read_verify_code(is_retry: bool) -> str:
+    """Default pairing-code prompt: read a line from stdin."""
+    if not sys.stdin.isatty():
+        raise AuthError(
+            "WeChat asked for the pairing code shown on the phone, but no "
+            "on_verify_code callback was given and stdin is not a terminal. "
+            "Pass on_verify_code to supply the code."
+        )
+    prompt = (
+        "Code mismatch — enter the pairing code shown in WeChat again: "
+        if is_retry
+        else "Enter the pairing code shown in WeChat on your phone: "
+    )
+    code = await asyncio.to_thread(input, prompt)
+    return code.strip()
+
+
 async def login(
     api: ILinkApi,
     *,
     base_url: str = DEFAULT_BASE_URL,
+    qr_base_url: str | None = None,
     cred_path: Path | None = None,
     force: bool = False,
     on_qr_url: Callable[[str], None] | None = None,
     on_scanned: Callable[[], None] | None = None,
     on_expired: Callable[[], None] | None = None,
+    on_verify_code: Callable[[bool], str] | None = None,
 ) -> Credentials:
-    """QR code login. Returns stored credentials if available and force=False."""
-    if not force:
-        stored = await load_credentials(cred_path)
-        if stored:
-            return stored
+    """QR code login. Returns stored credentials if available and force=False.
+
+    ``qr_base_url`` is the host for the QR code requests. It defaults to the
+    fixed iLink host. Set it to route the login through a proxy hub.
+    """
+    qr_base_url = qr_base_url or FIXED_QR_BASE_URL
+    stored = await load_credentials(cred_path)
+    if not force and stored:
+        return stored
+
+    # Send known local tokens so the server can answer binded_redirect
+    # instead of issuing a duplicate session for an already-bound bot.
+    local_token_list = [stored.token] if stored and stored.token else []
 
     qr_refresh_count = 0
     while True:
@@ -80,7 +114,7 @@ async def login(
                 f"QR code expired {MAX_QR_REFRESH_COUNT} times — login aborted"
             )
 
-        qr = await api.get_qr_code(base_url)
+        qr = await api.get_qr_code(qr_base_url, local_token_list)
         qr_url = qr["qrcode_img_content"]
 
         if on_qr_url:
@@ -89,14 +123,20 @@ async def login(
             print(f"[wechatbot] Scan this URL in WeChat: {qr_url}", file=sys.stderr)
 
         last_status = ""
-        current_poll_base_url = base_url
+        current_poll_base_url = qr_base_url
+        # Pairing code awaiting server verification (pair-code login flow)
+        pending_verify_code: str | None = None
         while True:
-            status = await api.poll_qr_status(current_poll_base_url, qr["qrcode"])
-            current = status["status"]
+            status = await api.poll_qr_status(
+                current_poll_base_url, qr["qrcode"], pending_verify_code
+            )
+            current = status.get("status", "wait")
 
             if current != last_status:
                 last_status = current
                 if current == "scaned":
+                    # A pending pairing code that leads back to scaned was accepted
+                    pending_verify_code = None
                     if on_scanned:
                         on_scanned()
                     else:
@@ -127,6 +167,38 @@ async def login(
                 )
                 await save_credentials(creds, cred_path)
                 return creds
+
+            # Pair-code challenge: ask the user for the digits shown in WeChat
+            if status_needs_verify_code(current):
+                is_retry = pending_verify_code is not None
+                if on_verify_code:
+                    pending_verify_code = on_verify_code(is_retry)
+                else:
+                    pending_verify_code = await _read_verify_code(is_retry)
+                continue  # Re-poll immediately with the code attached
+
+            # Too many wrong pairing codes: server blocked this QR — get a new one
+            if current == "verify_code_blocked":
+                print(
+                    "[wechatbot] Pairing code blocked after repeated mismatches "
+                    "— requesting new QR",
+                    file=sys.stderr,
+                )
+                pending_verify_code = None
+                break  # Outer loop requests a new QR (counts toward refresh limit)
+
+            # Already bound to this client: reuse existing local credentials
+            if current == "binded_redirect":
+                if stored:
+                    print(
+                        "[wechatbot] Bot already bound — reusing stored credentials",
+                        file=sys.stderr,
+                    )
+                    return stored
+                raise AuthError(
+                    "Server reports this bot is already bound to this client "
+                    "(binded_redirect), but no local credentials were found"
+                )
 
             # Handle IDC redirect
             if current == "scaned_but_redirect":
